@@ -1,6 +1,6 @@
 ﻿; Installer for KakaoTalkUI MCP (per user, no administrator rights).
 ; Built by tools/build_installer.py, which passes the version and folders:
-;   ISCC /DAppVersion=1.1.2 /DSourceDir=<dist\KakaoTalkUI-MCP> /DOutputDir=<dist> installer\KakaoTalkUI-MCP.iss
+;   ISCC /DAppVersion=1.2.0 /DSourceDir=<dist\KakaoTalkUI-MCP> /DOutputDir=<dist> installer\KakaoTalkUI-MCP.iss
 ; A trial build for testing next to a real install passes its own AppId, AppName and DirName.
 
 #ifndef AppVersion

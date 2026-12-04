@@ -633,6 +633,7 @@ function Room($name) {
  $w[0]
 }
 function Front($w) {
+ if('KakaoMsg' -as [type]){[void][KakaoMsg]::Unguard()}   # the real keyboard or mouse comes next: stop handing the front back
  $script:targetHwnd=[IntPtr]$w.Current.NativeWindowHandle
  if([KakaoInput]::GetForegroundWindow() -eq $script:targetHwnd){return}
  if([KakaoInput]::IsIconic($script:targetHwnd)){[void][KakaoInput]::ShowWindow($script:targetHwnd,9)}
@@ -1132,6 +1133,7 @@ function ChatTab($w){
  if($tab.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$tog)){
   if($tog.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){return}
  }
+ if((Press $tab) -and (WaitFor {if(MainList $w 'ChatRoomList'){$true}} 1000)){return}
  Invoke $tab
  Start-Sleep -Milliseconds 200
 }
@@ -1647,12 +1649,39 @@ public static class KakaoMsg {
   IntPtr l=ClientPoint(h,sx,sy);
   return PostMessageW(h,0x200,IntPtr.Zero,l)&&PostMessageW(h,0x201,new IntPtr(1),l)&&PostMessageW(h,0x202,IntPtr.Zero,l);
  }
+ // Text typed into the Qt window as character messages: no real keyboard, no clipboard, and the
+ // window is not brought to the front. Characters outside the basic plane and line feeds do not
+ // arrive this way; a paragraph separator (U+2029) arrives as a line break.
+ public static bool Type(IntPtr h,string text){
+  int n=0;
+  foreach(char c in text){
+   if(!PostMessageW(h,0x0102,new IntPtr(c),new IntPtr(1)))return false;
+   if(++n%200==0)Thread.Sleep(15);
+  }
+  return true;
+ }
+ // Backspace (8) or End (0x23) pressed and released as messages.
+ public static bool Tap(IntPtr h,int key,int count){
+  int scan=key==8?0x0E:0x4F,extended=key==8?0:1<<24;
+  IntPtr down=new IntPtr((scan<<16)|extended|1),up=new IntPtr(unchecked((int)(0xC0000001u|(uint)(scan<<16)|(uint)extended)));
+  for(int i=0;i<count;i++){
+   if(!PostMessageW(h,0x0100,new IntPtr(key),down)||!PostMessageW(h,0x0101,new IntPtr(key),up))return false;
+   if((i+1)%200==0)Thread.Sleep(15);
+  }
+  return true;
+ }
  public static bool Wheel(IntPtr h,int sx,int sy,int delta){
   return Send(h,0x20A,new IntPtr(delta<<16),new IntPtr(unchecked((int)(((uint)(sy&0xFFFF)<<16)|(uint)(sx&0xFFFF)))));
  }
  public static long[] ProcessWindows(int pid,string cls){
   var found=new List<long>();
   EnumWindows((h,l)=>{uint p;GetWindowThreadProcessId(h,out p);if(p==pid&&IsWindowVisible(h)&&Class(h)==cls)found.Add(h.ToInt64());return true;},IntPtr.Zero);
+  return found.ToArray();
+ }
+ // KakaoTalk's open menus: Qt names the window class of a menu "Qt<version>QWindowPopup...".
+ public static long[] MenuWindows(int pid){
+  var found=new List<long>();
+  EnumWindows((h,l)=>{uint p;GetWindowThreadProcessId(h,out p);if(p==pid&&IsWindowVisible(h)&&Class(h).Contains("QWindowPopup"))found.Add(h.ToInt64());return true;},IntPtr.Zero);
   return found.ToArray();
  }
  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
@@ -1703,7 +1732,53 @@ public static class KakaoMsg {
   if(previous==IntPtr.Zero||now==previous||!IsWindow(previous))return false;
   GetWindowThreadProcessId(now,out nowPid);GetWindowThreadProcessId(previous,out previousPid);
   if(nowPid!=pid||previousPid==pid)return false;
+  Thread.Sleep(GuardSettleMs);   // never in the middle of KakaoTalk's own switch (see Guard)
   return ToFront(previous);
+ }
+ // The same, all through a request. KakaoTalk does not ask to come forward, it forces its way (Qt
+ // attaches to the input of the program in front), so nothing short of another screen stops a new
+ // room, the Windows file dialog or a field set through UI Automation from taking the keyboard.
+ // This thread looks every 2 ms and gives the keyboard back once the KakaoTalk window has been in
+ // front for 40 ms. Not sooner: switching while KakaoTalk is still in the middle of its own switch
+ // leaves the user's window in front but deaf to the keyboard for seconds (measured with a stand-in
+ // typist during file sends: no wait lost a fifth of the keys that way, 15 ms or more none).
+ // It follows the user from program to program, and steps aside for the rest of the request when
+ // the user goes to KakaoTalk themselves (a mouse button, Alt or the Windows key within the last
+ // 0.3 s). The request's last GiveBack still returns the window they were in before.
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+ static bool Down(int key){return (GetAsyncKeyState(key)&0x8000)!=0;}
+ [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+ [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
+ const int GuardSettleMs=40;
+ static long guardUser;static int guardPid;static Thread guardThread;static readonly object guardLock=new object();
+ public static void Guard(IntPtr user,int pid){
+  uint userPid=0;if(user!=IntPtr.Zero)GetWindowThreadProcessId(user,out userPid);
+  if(user==IntPtr.Zero||userPid==(uint)pid){Interlocked.Exchange(ref guardUser,0);return;}
+  guardPid=pid;Interlocked.Exchange(ref guardUser,user.ToInt64());
+  lock(guardLock){
+   if(guardThread==null||!guardThread.IsAlive){guardThread=new Thread(GuardLoop);guardThread.IsBackground=true;guardThread.Start();}
+  }
+ }
+ // Stops the guard; returns the window it was keeping in front (zero when it was not set or had stepped aside).
+ public static IntPtr Unguard(){return new IntPtr(Interlocked.Exchange(ref guardUser,0));}
+ static void GuardLoop(){
+  bool fine=false;long userActed=0,frontSince=0;
+  while(true){
+   long user=Interlocked.Read(ref guardUser),now=DateTime.UtcNow.Ticks;
+   if(user==0){if(fine){timeEndPeriod(1);fine=false;}frontSince=0;Thread.Sleep(30);continue;}
+   if(!fine){timeBeginPeriod(1);fine=true;}
+   if(Down(1)||Down(2)||Down(0x12)||Down(0x5B)||Down(0x5C))userActed=now;
+   IntPtr front=GetForegroundWindow();uint pid=0;
+   if(front!=IntPtr.Zero)GetWindowThreadProcessId(front,out pid);
+   if(front==IntPtr.Zero||front.ToInt64()==user)frontSince=0;
+   else if(pid!=(uint)guardPid){frontSince=0;Interlocked.CompareExchange(ref guardUser,front.ToInt64(),user);}
+   else{
+    if(frontSince==0)frontSince=now;
+    if(now-userActed<3000000||!IsWindow(new IntPtr(user)))Interlocked.CompareExchange(ref guardUser,0,user);
+    else if(now-frontSince>=GuardSettleMs*10000L){ToFront(new IntPtr(user));frontSince=0;}
+   }
+   Thread.Sleep(2);
+  }
  }
  [StructLayout(LayoutKind.Sequential)] struct RECT{public int left,top,right,bottom;}
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out RECT r);
@@ -1739,13 +1814,94 @@ function StableRowBox($find,[int]$timeout=2500){
 function ShowQuietly([IntPtr]$hwnd){
  if([KakaoMsg]::IsIconic($hwnd)){[void][KakaoMsg]::ShowWindow($hwnd,4);Start-Sleep -Milliseconds 250}
 }
+# Pressing and typing with window messages. UI Automation's Invoke, SetValue and SetFocus make
+# KakaoTalk come in front of the program the user is in; messages sent to the window do not.
+function OwnWindow($element){
+ # The window that takes the messages for this element: its own, or the nearest one above it.
+ $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+ for($depth=0;$element -and $depth -lt 40;$depth++){
+  $handle=$element.Current.NativeWindowHandle
+  if($handle){return [IntPtr]$handle}
+  $element=$walker.GetParent($element)
+ }
+ [IntPtr]::Zero
+}
+function Press($element){
+ # $false when there is nothing on screen to press (a hidden window, a control out of view).
+ if($null -eq $element){return $false}
+ try {
+  $hwnd=OwnWindow $element
+  if($hwnd -eq [IntPtr]::Zero){return $false}
+  ShowQuietly $hwnd
+  $box=$element.Current.BoundingRectangle
+  if($box.IsEmpty -or $element.Current.IsOffscreen){return $false}
+  [KakaoMsg]::PostClick($hwnd,[int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))
+ } catch {$false}
+}
+function PressOrInvoke($element){
+ if(-not (Press $element)){Invoke $element}
+}
+function PostText([IntPtr]$hwnd,[string]$text){[KakaoMsg]::Type($hwnd,$text)}
+function PostKey([IntPtr]$hwnd,[int]$key,[int]$count){[KakaoMsg]::Tap($hwnd,$key,$count)}
+function CanType([string]$text){
+ # '@' opens the mention list, and emoji and control characters do not arrive. A line break does,
+ # typed as a paragraph separator (see TypeInto).
+ foreach($c in $text.ToCharArray()){
+  if([char]::IsSurrogate($c) -or ([char]::IsControl($c) -and $c -ne "`n") -or $c -eq '@'){return $false}
+ }
+ $true
+}
+function TypeInto($field,[string]$text){
+ # Replace the field's text by typing. $true only when the field then holds exactly $text.
+ if(-not (CanType $text)){return $false}
+ $value=Value $field
+ if([string]$value.Current.Value -ceq $text){return $true}
+ $hwnd=OwnWindow $field
+ if($hwnd -eq [IntPtr]::Zero -or -not (Press $field)){return $false}   # the press puts the caret in the field
+ Start-Sleep -Milliseconds 120
+ for($round=0;$round -lt 4;$round++){
+  $left=([string]$value.Current.Value).Length
+  if(-not $left){break}
+  # End reaches the end of the caret's line only, so text of several lines may not empty this way;
+  # the caller then sets the value instead. (No Delete key: it must never reach a list by mistake.)
+  [void](PostKey $hwnd 0x23 1)
+  [void](PostKey $hwnd 8 ($left+2))
+  $deadline=[DateTime]::UtcNow.AddMilliseconds(400)
+  while(([string]$value.Current.Value).Length -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 20}
+ }
+ if(([string]$value.Current.Value).Length){return $false}
+ if($text.Length){
+  # The Enter key would send the message, and a typed line feed is dropped. A paragraph separator
+  # (U+2029) is taken as text and makes the line break; the field then reads it back as a line feed.
+  if(-not (PostText $hwnd $text.Replace("`n",[string][char]0x2029))){return $false}
+  $deadline=[DateTime]::UtcNow.AddMilliseconds(600+$text.Length*3)
+  while([string]$value.Current.Value -cne $text -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 20}
+ }
+ [string]$value.Current.Value -ceq $text
+}
+function InFront([IntPtr]$hwnd){
+ $hwnd -ne [IntPtr]::Zero -and [KakaoInput]::GetForegroundWindow() -eq $hwnd
+}
+function EnterDraft($field,[string]$text){
+ # Typed when every character can be typed; otherwise set through UI Automation, which puts
+ # KakaoTalk in front for a moment. A window that is in front already is set too: there is nothing
+ # to take from the user, and it draws each typed character (about 4 ms a character, against 0.5 ms
+ # behind another program).
+ if((InFront (OwnWindow $field)) -or -not (TypeInto $field $text)){(Value $field).SetValue($text)}
+ if([string](Value $field).Current.Value -cne $text){throw 'Input verification failed'}
+}
 function OpenRowByMessage($w,$find,$lookup){
+ # Two tries: now and then a double click lands while the result list is still moving and opens
+ # nothing, and the other ways of opening the row put KakaoTalk in front of the user's program.
  $hwnd=[IntPtr]$w.Current.NativeWindowHandle
  ShowQuietly $hwnd
- $box=StableRowBox $find
- if($null -eq $box){return $null}
- if(-not [KakaoMsg]::DoubleClick($hwnd,[int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))){return $null}
- WaitFor $lookup 2500
+ for($try=0;$try -lt 2;$try++){
+  $box=StableRowBox $find
+  if($null -eq $box){return $null}
+  if(-not [KakaoMsg]::DoubleClick($hwnd,[int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))){return $null}
+  $opened=WaitFor $lookup 1400
+  if($opened){return $opened}
+ }
 }
 function WheelStep([IntPtr]$hwnd,[int]$x,[int]$y,[int]$delta){
  [void][KakaoMsg]::Wheel($hwnd,$x,$y,$delta)
@@ -1760,20 +1916,27 @@ function MainTab($w,[string[]]$names,[string]$listPrefix){
  if($list){return $list}
  $tab=@(Children $w | Where-Object {$_.Current.ClassName -like 'TabMenuButton*' -and $_.Current.Name -in $names}) | Select-Object -First 1
  if(-not $tab){throw 'KakaoTalk main tab not found'}
- Invoke $tab
- $list=WaitFor {MainList $w $listPrefix} 2500
+ $list=if(Press $tab){WaitFor {MainList $w $listPrefix} 1500}
+ if(-not $list){
+  Invoke $tab
+  $list=WaitFor {MainList $w $listPrefix} 2500
+ }
  if(-not $list){throw 'KakaoTalk list did not open'}
  @($list)[0]
+}
+function SearchButton($w){
+ $cond=[System.Windows.Automation.OrCondition]::new(
+  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'통합검색 Ctrl+F'),
+  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Search Ctrl+F'))
+ $w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
 }
 function SearchField($w,[bool]$open){
  $find={[KakaoUia]::FindByClassPrefix($w,'TextField') | Select-Object -First 1}
  $field=& $find
  if($field -or -not $open){return $field}
- $cond=[System.Windows.Automation.OrCondition]::new(
-  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'통합검색 Ctrl+F'),
-  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Search Ctrl+F'))
- $button=$w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
- if(TryInvoke $button){$field=WaitFor $find 1500}
+ $button=SearchButton $w
+ if(Press $button){$field=WaitFor $find 1500}
+ if(-not $field -and (TryInvoke $button)){$field=WaitFor $find 1500}
  if($field){@($field)[0]}
 }
 function ListCapture($list){
@@ -1956,13 +2119,11 @@ function CollectMainList($w,$list,[string[]]$rowPrefixes,[int]$max,[int]$budgetM
 function CloseSearch($w,[bool]$settle=$true){
  # The search panel replaces the list with its own rows, even with an empty query.
  if(-not (SearchField $w $false)){return}
- $cond=[System.Windows.Automation.OrCondition]::new(
-  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'통합검색 Ctrl+F'),
-  [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Search Ctrl+F'))
- $button=$w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cond)
- if(-not (TryInvoke $button)){return}
+ $button=SearchButton $w
+ if(-not (Press $button) -and -not (TryInvoke $button)){return}
  if(-not $settle){return}
- $null=WaitFor {if(-not (SearchField $w $false)){$true}} 1500
+ $closed=WaitFor {if(-not (SearchField $w $false)){$true}} 1500
+ if(-not $closed -and (TryInvoke $button)){$null=WaitFor {if(-not (SearchField $w $false)){$true}} 1500}
  Start-Sleep -Milliseconds 300
 }
 function FullList($w,[string[]]$tabNames,[string]$listPrefix){
@@ -1980,6 +2141,13 @@ function FileBubbleCount($w,[string]$kind,[string]$name){
  @([KakaoUia]::FindByClassPrefix($w,'ChatLogContentFile') | Where-Object {
   $_.Current.Name.Contains($name) -or @(Children $_ | Where-Object {$_.Current.Name.Contains($name)}).Count
  }).Count
+}
+function LastRowIs($w,[string]$kind,[string]$name){
+ # The room's newest row is its own bubble for this attachment.
+ $last=@(Messages @(ChatItems $w)) | Select-Object -Last 1
+ if(-not $last -or $last.outgoing -ne $true){return $false}
+ if($kind -eq 'image'){return [bool]($last.is_photo -or $last.is_video)}
+ [bool]$last.is_file -and ([string]$last.text).Contains($name)
 }
 function SendFileQt {
  # Room's own file button -> Windows file dialog -> KakaoTalk's confirm window -> new bubble.
@@ -2018,11 +2186,20 @@ function SendFileQt {
  $send=@(Children @($confirm)[0] | Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled -and ($_.Current.ClassName -like 'MainButton*' -or $_.Current.Name -match '^(\d+\s*개\s*)?(전송|보내기)$|^Send( \d+)?$')})
  if($send.Count -ne 1){throw 'Send button not found in the file confirm window; nothing was sent'}
  $script:dispatched=$true
- Invoke $send[0]
- $deadline=[DateTime]::UtcNow.AddSeconds(8)
+ PressOrInvoke $send[0]
+ $deadline=[DateTime]::UtcNow.AddSeconds(8);$closedLooks=0
  do {
   Start-Sleep -Milliseconds 120
-  try {if((FileBubbleCount (FileRoom) $kind $name) -gt $before){return @{sent=$true;confirmation='room_bubble'}}} catch {}
+  try {
+   $room=FileRoom
+   if((FileBubbleCount $room $kind $name) -gt $before){return @{sent=$true;confirmation='room_bubble'}}
+   # The room gives only the rows in view, so the count stays as it was when a bubble like the new
+   # one scrolls out as it comes in. KakaoTalk having closed its confirm window, with this
+   # attachment as the newest row on two looks in a row, says the same.
+   if(-not @([KakaoUia]::FindByClassPrefix($room,'FileTransferWindow')).Count -and (LastRowIs $room $kind $name)){
+    if(++$closedLooks -ge 2){return @{sent=$true;confirmation='confirm_closed'}}
+   } else {$closedLooks=0}
+  } catch {}
  } while([DateTime]::UtcNow -lt $deadline)
  throw 'File attachment started, but sending could not be confirmed. Inspect the room; do not retry automatically.'
 }
@@ -2587,6 +2764,15 @@ function RunRequest($request) {
   $previousWindow=[KakaoInput]::GetForegroundWindow()
   $script:lastInput=[KakaoInput]::InputTick()
  }
+ # These work with window messages alone, so a KakaoTalk window that comes forward is sent straight
+ # back behind the program the user is in (see KakaoMsg.Guard).
+ if('KakaoMsg' -as [type]){
+  [void][KakaoMsg]::Unguard()
+  if(-not $request.focus -and ($request.action -in 'open','send','download','search','read','chats','friends','close' -or
+     ($request.qt -and $request.action -in 'file','participants'))){
+   [KakaoMsg]::Guard($previousWindow,[int]$request.process_id)
+  }
+ }
  $result = switch ($request.action) {
   'legacy_send_button' {
    $w=FileRoom
@@ -2668,7 +2854,7 @@ function RunRequest($request) {
    if(-not $field){throw 'Search input not found'}
    $value=Value $field;$previous=[string]$value.Current.Value
    try {
-    if($previous -cne $request.query){$value.SetValue($request.query)}
+    if($previous -cne $request.query){EnterDraft $field $request.query}
     Start-Sleep -Milliseconds 250
     $list=@(Children $w | Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::List -and -not $_.Current.IsOffscreen}) | Select-Object -First 1
     $rows=if($list){ListCaptureStable $list 1200}else{@()}
@@ -2676,7 +2862,7 @@ function RunRequest($request) {
     $results=@(foreach($row in $rows){if($row.header){$section=$row.name}else{@{name=$row.name;kind=$row.cls;section=$section}}})
     @{results=$results}
    } finally {
-    if($previous -cne $request.query){try{$value.SetValue($previous)}catch{}}
+    if($previous -cne $request.query){try{EnterDraft $field $previous}catch{}}
     if(-not $panelWasOpen){try{CloseSearch $w $false}catch{}}
    }
   }
@@ -2703,23 +2889,43 @@ function RunRequest($request) {
    if(-not $wasOpen){
     $drawerBtn=[KakaoUia]::FindDrawerButton($w)
     if(-not $drawerBtn){throw 'Participant drawer or button not found in target room'}
-    $invoked=TryInvoke $drawerBtn
-    if(-not $invoked){
-     $tog=$null
-     if($drawerBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$tog)){
-      $tog.Toggle()
-      $invoked=$true
+    $pressedAt=[Diagnostics.Stopwatch]::StartNew()
+    $readNames={
+     $openedPopup=OwnedPopup
+     $found=@()
+     if($openedPopup){$found=@([KakaoUia]::FindParticipantNames($openedPopup,$false))}
+     # A posted click returns before the member window is up, and its names can already be read
+     # through the room by then: wait for the window itself, or it would be left open.
+     if(-not $found.Count -and ($openedPopup -or $pressedAt.ElapsedMilliseconds -ge 700)){$found=@([KakaoUia]::FindParticipantNames($w,$true))}
+     if($found.Count){@{popup=$openedPopup;names=$found}}
+    }
+    $menusBefore=@([KakaoMsg]::MenuWindows([int]$request.process_id))
+    $newMenus={@([KakaoMsg]::MenuWindows([int]$request.process_id) | Where-Object {$_ -notin $menusBefore})}
+    $noList=$false
+    $shown=$null
+    if(Press $drawerBtn){
+     $shown=@(WaitFor {$seen=& $readNames;if($seen){$seen}elseif(-not (OwnedPopup) -and @(& $newMenus).Count){@{menu=$true}}} 1500)[0]
+     if($shown -and $shown.menu){
+      # A room with no member list (the chat with yourself): the button opens a menu instead.
+      foreach($menu in @(& $newMenus)){[void][KakaoMsg]::Close([IntPtr]$menu)}
+      $null=WaitFor {if(-not @(& $newMenus).Count){$true}} 800
+      $noList=$true;$shown=$null
      }
     }
-    if(-not $invoked){throw 'Could not open participant drawer'}
-    $deadline=[DateTime]::UtcNow.AddMilliseconds(1500)
-    do {
-     $openedPopup=OwnedPopup
-     if($openedPopup){$names=@([KakaoUia]::FindParticipantNames($openedPopup,$false))}
-     if(-not $names.Count){$names=@([KakaoUia]::FindParticipantNames($w,$true))}
-     if($names.Count){break}
-     Start-Sleep -Milliseconds 60
-    } while([DateTime]::UtcNow -lt $deadline)
+    if(-not $shown -and -not $noList){
+     $invoked=TryInvoke $drawerBtn
+     if(-not $invoked){
+      $tog=$null
+      if($drawerBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$tog)){
+       $tog.Toggle()
+       $invoked=$true
+      }
+     }
+     if(-not $invoked){throw 'Could not open participant drawer'}
+     $pressedAt.Restart()
+     $shown=@(WaitFor $readNames 1500)[0]
+    }
+    if($shown){$openedPopup=$shown.popup;$names=@($shown.names)}else{$openedPopup=OwnedPopup}
    }
    # The member window shows a few rows at a time; walk it to the end before it is closed.
    $memberWindow=if($openedPopup){$openedPopup}else{$popup}
@@ -2732,13 +2938,17 @@ function RunRequest($request) {
      $winPat=$null
      if($openedPopup.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern,[ref]$winPat)){
       try {$winPat.Close()} catch {}
+      # The next call on this room must not meet the member window still on its way out.
+      $null=WaitFor {if(-not (OwnedPopup)){$true}} 1000
      }
-    } elseif($drawerBtn) {
-     $tog=$null
-     if($drawerBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$tog)){
-      try {$tog.Toggle()} catch {}
-     } else {
-      $null=TryInvoke $drawerBtn
+    } elseif($drawerBtn -and -not $noList) {
+     if(-not (Press $drawerBtn)){
+      $tog=$null
+      if($drawerBtn.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$tog)){
+       try {$tog.Toggle()} catch {}
+      } else {
+       $null=TryInvoke $drawerBtn
+      }
      }
     }
    }
@@ -2778,13 +2988,10 @@ function RunRequest($request) {
    $panelWasOpen=[bool](SearchField $w $false)
    $field=if('KakaoUia' -as [type]){[KakaoUia]::FindByClassPrefix($w,'TextField') | Select-Object -First 1}else{Children $w | Where-Object {$_.Current.ClassName -like 'TextField*'} | Select-Object -First 1}
    if(-not $field){
-    $searchBtnCond=[System.Windows.Automation.OrCondition]::new(
-     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'통합검색 Ctrl+F'),
-     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Search Ctrl+F')
-    )
-    $button=$w.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$searchBtnCond)
+    $button=SearchButton $w
     $lookup={if('KakaoUia' -as [type]){[KakaoUia]::FindByClassPrefix($w,'TextField') | Select-Object -First 1}else{Children $w | Where-Object {$_.Current.ClassName -like 'TextField*'} | Select-Object -First 1}}
-    if(TryInvoke $button){$field=WaitFor $lookup 1000}
+    if(Press $button){$field=WaitFor $lookup 1000}
+    if(-not $field -and (TryInvoke $button)){$field=WaitFor $lookup 1000}
     if(-not $field){
      Front $w
      if(-not (& $lookup)){Click $button}
@@ -2792,11 +2999,12 @@ function RunRequest($request) {
     }
    }
    if(-not $field){throw 'Search input not found'}
+   $field=@($field)[0]
    $searchValue=Value $field
    $previousQuery=$searchValue.Current.Value
    if($null -eq $previousQuery){$previousQuery=''}
    try {
-    if($previousQuery -cne $request.room){$searchValue.SetValue($request.room)}
+    if($previousQuery -cne $request.room){EnterDraft $field $request.room}
     # Results arrive in parts, so a row is chosen only from a list that read the same twice.
     $script:pickSeen=$null
     $pick={
@@ -2838,7 +3046,7 @@ function RunRequest($request) {
      $opened=WaitFor $lookup 3000
     }
    } finally {
-    if($previousQuery -cne $request.room -and $searchValue.Current.Value -ceq $request.room){$searchValue.SetValue($previousQuery)}
+    if($previousQuery -cne $request.room -and $searchValue.Current.Value -ceq $request.room){try{EnterDraft $field $previousQuery}catch{}}
     if(-not $panelWasOpen){try{CloseSearch $w $false}catch{}}
    }
    $opened=Room $request.room
@@ -2974,8 +3182,7 @@ function RunRequest($request) {
     }
     if($snapItems.Count){$beforeMsgs=@(Messages $snapItems)}
    }
-   $v.SetValue($request.text)
-   if($v.Current.Value -cne $request.text){throw 'Input verification failed'}
+   EnterDraft $i $request.text
    if(([KakaoUia]::FindByClassPrefix($w,'ClipboardImageWindow')).Count){throw 'Image preview is open in target room'}
    AssertRoomReady $w
    $deadline=[DateTime]::UtcNow.AddMilliseconds(400)
@@ -2989,7 +3196,7 @@ function RunRequest($request) {
    AssertDraft $i $request.text
    $null=Room $request.room
    $script:dispatched=$true
-   Invoke $button
+   PressOrInvoke $button
    $deadline=[DateTime]::UtcNow.AddMilliseconds(1500)
    $cleared=$false
    while($true){
@@ -3039,8 +3246,11 @@ function RunRequest($request) {
 } finally {
  if($request.action -in 'open','send','file','download','participants','search','read','chats','friends','mention','copy','close' -and
     -not $request.focus -and ('KakaoMsg' -as [type])){
+  # The guard followed the user if they changed programs during the request.
+  $followed=[KakaoMsg]::Unguard()
+  if($followed -ne [IntPtr]::Zero){$previousWindow=$followed}
   try {[void][KakaoMsg]::GiveBack($previousWindow,[int]$request.process_id)} catch {}
- }
+ } elseif('KakaoMsg' -as [type]){[void][KakaoMsg]::Unguard()}
  if($request.action -in 'copy','image','file','mention','download' -and $script:targetHwnd -and
      $previousWindow -ne [IntPtr]::Zero -and [KakaoInput]::InputTick() -eq $script:lastInput){
   $current=[KakaoInput]::GetForegroundWindow()

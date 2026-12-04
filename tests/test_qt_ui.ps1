@@ -321,12 +321,116 @@ if($script:tabInvokes -ne 0){throw 'Already-selected English Chats tab should no
 $tabUnselected = New-Object PSCustomObject -Property @{Current=@{Name='Chats';ClassName='TabMenuButton_QML'}}
 $tabUnselected | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {param($pat,[ref]$outPat) return $false}
 $script:mockTabs=@($tabUnselected)
+# The tab is pressed with window messages. UI Automation's Invoke brings the window to the front,
+# so it is used only when the press cannot be posted or shows no chat list.
+$script:tabPresses=0;$script:pressPosts=$true;$script:pressOpens=$true
+function Press($el){$script:tabPresses++;if($script:pressPosts -and $script:pressOpens){$script:chatListShown=$true};$script:pressPosts}
 ChatTab 'main'
-if($script:tabInvokes -ne 1){throw 'Unselected English Chats tab should be invoked once'}
+if($script:tabPresses -ne 1 -or $script:tabInvokes -ne 0){throw "An unselected Chats tab should be pressed with messages only: presses=$script:tabPresses invokes=$script:tabInvokes"}
+$script:chatListShown=$false;$script:pressPosts=$false
+ChatTab 'main'
+if($script:tabInvokes -ne 1){throw 'A tab that cannot be pressed with messages should be invoked once'}
+$script:pressPosts=$true;$script:pressOpens=$false
+ChatTab 'main'
+if($script:tabInvokes -ne 2){throw 'A press that shows no chat list should fall back to one invoke'}
 $script:chatListShown=$true
 ChatTab 'main'
-if($script:tabInvokes -ne 1){throw 'A chat list that is already showing needs no tab switch'}
+if($script:tabInvokes -ne 2 -or $script:tabPresses -ne 3){throw 'A chat list that is already showing needs no tab switch'}
 'ChatTab English and selection-skip scenarios passed'
+
+# Text goes into a field as typed window messages, and buttons are pressed the same way. Setting a
+# value or invoking through UI Automation pulls the KakaoTalk window in front of the user's program,
+# so those stay as the fallback for what cannot be typed or pressed.
+foreach($fnName in @('CanType','TypeInto','EnterDraft','PressOrInvoke')){
+ $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
+ if(-not $fnAst){throw "Missing function: $fnName"}
+ . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+$smile=[char]::ConvertFromUtf32(0x1F600)
+if(-not (CanType '가나다 abc 123 !?') -or -not (CanType '') -or -not (CanType "첫 줄`n둘째 줄")){throw 'Plain text and line breaks should be typed'}
+foreach($hard in @("웃음 $smile","a`tb","a`r`nb",'user@example.com')){if(CanType $hard){throw 'Emoji, tabs, carriage returns and @ are not typed'}}
+$field=New-Object PSCustomObject
+$field | Add-Member -MemberType ScriptProperty -Name Current -Value {@{Value=$script:draft}}
+$field | Add-Member -MemberType ScriptMethod -Name SetValue -Value {param($text) $script:setValues++;$script:draft=$text}
+function Value($e){$e}
+function OwnWindow($e){[IntPtr]7}
+function Press($e){$script:presses++;$script:pressPosts}
+# The field as KakaoTalk's behaves: a typed paragraph separator becomes a line break, a typed line feed
+# is dropped, End goes to the end of the caret's line only and Backspace eats what is before the caret.
+function PostText($hwnd,$text){$script:typed+=$text;$script:draft+=$text.Replace("`n",'').Replace([string][char]0x2029,"`n")+$script:garble;$script:caret=$null;$true}
+function PostKey($hwnd,$key,$count){
+ $at=if($null -eq $script:caret){$script:draft.Length}else{$script:caret}
+ if($key -eq 0x23){$next=$script:draft.IndexOf("`n",$at);$at=if($next -lt 0){$script:draft.Length}else{$next}}
+ elseif($key -eq 8){$cut=[Math]::Min($count,$at);$script:draft=$script:draft.Remove($at-$cut,$cut);$at-=$cut}
+ else{throw "Only End and Backspace may be sent as keys, not $key"}
+ $script:caret=$at
+}
+function Invoke($e){$script:invokes++}
+function InFront($hwnd){$script:inFront}
+function Reset-Typing($draft){$script:inFront=$false;$script:draft=$draft;$script:caret=$null;$script:typed='';$script:garble='';$script:presses=0;$script:setValues=0;$script:invokes=0;$script:pressPosts=$true}
+Reset-Typing ''
+if(-not (TypeInto $field '보낼 글 abc') -or $script:draft -cne '보낼 글 abc' -or $script:presses -ne 1 -or $script:setValues -ne 0){throw 'Plain text was not typed into the empty field'}
+Reset-Typing '이전 검색어'
+if(-not (TypeInto $field '새 검색어') -or $script:draft -cne '새 검색어' -or $script:setValues -ne 0){throw 'Old text was not replaced by typing'}
+Reset-Typing '지울 글'
+if(-not (TypeInto $field '') -or $script:draft -cne '' -or $script:typed -cne ''){throw 'The field was not cleared by typing'}
+Reset-Typing '그대로'
+if(-not (TypeInto $field '그대로') -or $script:presses -ne 0){throw 'A field that already holds the text needs no typing'}
+Reset-Typing '';$script:pressPosts=$false
+if((TypeInto $field 'abc') -or $script:typed -cne '' -or $script:draft -cne ''){throw 'Nothing may be typed into a field that could not be pressed'}
+Reset-Typing '';$script:garble='x'
+if(TypeInto $field 'abc'){throw 'Typing that left other text must not count as done'}
+Reset-Typing ''
+if((TypeInto $field "웃음 $smile") -or $script:presses -ne 0 -or $script:typed -cne ''){throw 'Emoji must not be typed'}
+Reset-Typing ''
+EnterDraft $field '보낼 글'
+if($script:draft -cne '보낼 글' -or $script:setValues -ne 0){throw 'A plain draft should be typed, not set'}
+Reset-Typing ''
+EnterDraft $field "첫 줄`n둘째 줄`n`n넷째 줄"
+if($script:draft -cne "첫 줄`n둘째 줄`n`n넷째 줄" -or $script:setValues -ne 0 -or $script:typed.Contains("`n")){throw 'A draft with line breaks should be typed, each break as a paragraph separator'}
+Reset-Typing "첫 줄`n둘째 줄`n셋째 줄`n넷째 줄`n다섯째 줄`n여섯째 줄";$script:caret=1
+EnterDraft $field '새 글'
+if($script:draft -cne '새 글' -or $script:setValues -ne 1 -or $script:typed -cne ''){throw 'Old text of many lines that typing cannot empty should be replaced by one set, with nothing typed into it'}
+Reset-Typing ''
+EnterDraft $field "웃음 $smile`n둘째 줄"
+if($script:draft -cne "웃음 $smile`n둘째 줄" -or $script:setValues -ne 1 -or $script:typed -cne ''){throw 'A draft with an emoji should be set once'}
+Reset-Typing '';$script:garble='x'
+EnterDraft $field 'abc'
+if($script:draft -cne 'abc' -or $script:setValues -ne 1){throw 'A draft that typing got wrong should be set once'}
+# A window that is in front already has nothing to take from the user, and draws every typed
+# character (about 4 ms each, against 0.5 ms behind another program): its field is set.
+Reset-Typing '';$script:inFront=$true
+EnterDraft $field "보낼 글`n둘째 줄"
+if($script:draft -cne "보낼 글`n둘째 줄" -or $script:setValues -ne 1 -or $script:typed -cne '' -or $script:presses -ne 0){throw 'A field in the window that is in front should be set once, with nothing typed'}
+Reset-Typing ''
+PressOrInvoke 'button'
+if($script:presses -ne 1 -or $script:invokes -ne 0){throw 'A button that can be pressed must not be invoked'}
+Reset-Typing '';$script:pressPosts=$false
+PressOrInvoke 'button'
+if($script:invokes -ne 1){throw 'A button that cannot be pressed should be invoked once'}
+'Typing and pressing with window messages: scenarios passed'
+
+# A room shows UI Automation only the rows in view, so after an attachment is sent the count of
+# bubbles like it can stay as it was (one scrolled out as the new one came in). The newest row
+# being the room's own bubble for that attachment is the other sign that it went.
+$rowFn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'LastRowIs'},$true)
+if(-not $rowFn){throw 'Missing function: LastRowIs'}
+. ([scriptblock]::Create($rowFn.Extent.Text))
+function ChatItems($w){$script:rows}
+function Messages($items){$items}
+$script:rows=@(@{outgoing=$false;text='안녕하세요'},@{outgoing=$true;is_file=$true;text='파일: 일보.xlsx'})
+if(-not (LastRowIs 'room' 'file' '일보.xlsx')){throw 'The newest row is the sent file'}
+if(LastRowIs 'room' 'file' '월보.xlsx'){throw 'Another file is not the sent one'}
+if(LastRowIs 'room' 'image' 'a.png'){throw 'A file bubble is not a sent picture'}
+$script:rows=@(@{outgoing=$true;is_file=$true;text='파일: 일보.xlsx'},@{outgoing=$false;is_file=$true;text='파일: 일보.xlsx'})
+if(LastRowIs 'room' 'file' '일보.xlsx'){throw 'A file someone else sent is not ours'}
+$script:rows=@(@{outgoing=$true;is_file=$true;text='파일: 일보.xlsx'},@{outgoing=$true;text='일보.xlsx 보냈습니다'})
+if(LastRowIs 'room' 'file' '일보.xlsx'){throw 'Text that names the file is not the file'}
+$script:rows=@(@{outgoing=$true;is_photo=$true;text='사진'})
+if(-not (LastRowIs 'room' 'image' 'a.png')){throw 'The newest row is the sent picture'}
+$script:rows=@()
+if(LastRowIs 'room' 'file' '일보.xlsx'){throw 'A room with no rows shows nothing sent'}
+'LastRowIs scenarios passed'
 
 # Isolated FindOcrRoomMatch tests (exact, timestamp strip, badge strip, OCR space split, section preference, ambiguity).
 function New-MockOcrLine([string]$text, [double]$y, [array]$wordSpecs) {
@@ -378,6 +482,19 @@ try {
  $testBmp.Dispose()
 }
 'InitializeInput C# and BinarizeDarkText scenarios passed'
+
+# The window-message class must compile (Windows PowerShell builds it with the C# 5 compiler, warnings
+# as errors), and a guard that was never set has nothing to give back.
+$msgFn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'InitializeMsg'},$true)
+. ([scriptblock]::Create($msgFn.Extent.Text))
+InitializeMsg
+foreach($method in 'PostClick','DoubleClick','Type','Tap','MenuWindows','GiveBack','Guard','Unguard'){
+ if(-not [KakaoMsg].GetMethod($method)){throw "KakaoMsg has no $method"}
+}
+if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'A guard that was not set must give back no window'}
+[KakaoMsg]::Guard([IntPtr]::Zero,$PID)
+if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'There is nothing to guard without a window the user is in'}
+'InitializeMsg C# and guard scenarios passed'
 
 # Verify FindLegacyPopupSendCenter ignores header '파일 전송' and locates bottom '1개 전송' button.
 $popupLines=@(
