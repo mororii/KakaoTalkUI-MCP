@@ -1,6 +1,6 @@
 ﻿; Installer for KakaoTalkUI MCP (per user, no administrator rights).
 ; Built by tools/build_installer.py, which passes the version and folders:
-;   ISCC /DAppVersion=1.1.1 /DSourceDir=<dist\KakaoTalkUI-MCP> /DOutputDir=<dist> installer\KakaoTalkUI-MCP.iss
+;   ISCC /DAppVersion=1.1.2 /DSourceDir=<dist\KakaoTalkUI-MCP> /DOutputDir=<dist> installer\KakaoTalkUI-MCP.iss
 ; A trial build for testing next to a real install passes its own AppId, AppName and DirName.
 
 #ifndef AppVersion
@@ -73,13 +73,15 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "__pycache__,*.pyc"; Flags
 [Icons]
 Name: "{group}\AI 도구에 연결"; Filename: "{#Python}"; Parameters: "-m kakao_mcp --connect all-detected --report ""{#Report}"" --show"; WorkingDir: "{app}"
 Name: "{group}\연결 상태 보기"; Filename: "{#Python}"; Parameters: "-m kakao_mcp --clients --report ""{#Report}"" --show"; WorkingDir: "{app}"
-Name: "{group}\사용 안내"; Filename: "{app}\사용안내.txt"
+Name: "{group}\사용 안내"; Filename: "{#Python}"; Parameters: "-m kakao_mcp --guide"; WorkingDir: "{app}"
 Name: "{group}\{#AppName} 제거"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{#Python}"; Parameters: "-m kakao_mcp --connect all-detected --report ""{#Report}"""; WorkingDir: "{app}"; StatusMsg: "AI 도구에 연결하는 중..."; Flags: runhidden waituntilterminated; Tasks: connect
-Filename: "{#Report}"; Description: "AI 도구 연결 결과 보기"; Flags: postinstall shellexec nowait skipifsilent; Tasks: connect
-Filename: "{app}\사용안내.txt"; Description: "사용 안내 보기"; Flags: postinstall shellexec nowait skipifsilent unchecked
+; Nothing here is opened as a .txt file by Setup: that depends on the PC's program for .txt files, and where
+; Windows cannot start it Setup ends with "ShellExecuteEx failed; code 1753". The connection result is shown
+; on a wizard page ([Code]) and the guide is opened by the program, which says where the file is if it cannot.
+Filename: "{#Python}"; Parameters: "-m kakao_mcp --guide"; WorkingDir: "{app}"; Description: "사용 안내 보기"; Flags: postinstall nowait skipifsilent unchecked
 
 [UninstallRun]
 Filename: "{#Python}"; Parameters: "-m kakao_mcp --disconnect all --only-ours"; WorkingDir: "{app}"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "DisconnectAITools"
@@ -89,3 +91,41 @@ Filename: "{#Python}"; Parameters: "-m kakao_mcp --disconnect all --only-ours"; 
 Type: filesandordirs; Name: "{app}\app"
 Type: filesandordirs; Name: "{app}\python"
 Type: files; Name: "{#Report}"
+
+[Code]
+var
+  ResultPage: TOutputMsgMemoWizardPage;
+
+procedure InitializeWizard;
+begin
+  ResultPage := CreateOutputMsgMemoPage(wpInfoAfter, 'AI 도구 연결 결과',
+    '이 PC에 설치된 AI 도구에 연결한 결과입니다.',
+    '[연결됨]으로 나온 도구를 다시 시작하면 카카오톡 도구가 보입니다.', '');
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if PageID = ResultPage.ID then
+  begin
+    Result := True;
+    if WizardIsTaskSelected('connect') then
+      Result := not FileExists(ExpandConstant('{#Report}'));
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  if CurPageID = ResultPage.ID then
+  begin
+    ResultPage.RichEditViewer.Lines.Clear;
+    if LoadStringsFromFile(ExpandConstant('{#Report}'), Lines) then
+      for I := 0 to GetArrayLength(Lines) - 1 do
+        ResultPage.RichEditViewer.Lines.Add(Lines[I]);
+    { adding lines leaves the view at the last one: show it from the top (WM_VSCROLL, SB_TOP) }
+    SendMessage(ResultPage.RichEditViewer.Handle, $0115, 6, 0);
+  end;
+end;

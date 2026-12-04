@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-04
+
+- 설치 마지막에 `ShellExecuteEx 실패, 코드: 1753`("끝점 매퍼에서 사용 가능한 끝점이 더 이상 없습니다") 오류가 나던 것을 고쳤습니다. 설치기가 연결 결과 글 파일(`연결결과.txt`)을 열어 달라고 Windows에 맡겼는데, 글 파일을 여는 프로그램을 Windows가 실행하지 못하는 PC에서는 이 오류가 났습니다. 이제 연결 결과는 설치 창의 한 쪽으로 보여 줍니다.
+- 시작 메뉴의 "AI 도구에 연결"과 "연결 상태 보기"도 결과를 글 파일로 열지 않고 창으로 보여 줍니다(`--show`).
+- "사용 안내"는 프로그램이 엽니다(`--guide`). 열지 못하는 PC에서는 파일 위치와 안내 주소를 창으로 알려 줍니다.
+
 ## [1.1.1] - 2026-12-04
 
 - 이름을 **KakaoTalkUI MCP**로 바꿨습니다. 같은 PC에 안드로이드 방식의 "카카오톡 MCP"가 있으면 Windows 앱 목록과 시작 메뉴에서 둘이 구분되지 않았습니다. 설치 파일은 `KakaoTalkUI-MCP-Setup-1.1.1.exe`, 설치 위치는 `%LOCALAPPDATA%\Programs\KakaoTalkUI-MCP`, 시작 메뉴는 "KakaoTalkUI MCP"입니다.

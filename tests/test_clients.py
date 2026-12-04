@@ -344,6 +344,53 @@ def test_command_line_connects_what_is_installed_and_writes_a_report(homes, monk
         clients.main(['--connect', 'notepad'])
 
 
+def no_txt_program(path):
+    """What os.startfile does on a PC where Windows cannot start the program for .txt files."""
+    raise OSError(0, 'There are no more endpoints available from the endpoint mapper', None, 1753)
+
+
+def test_show_puts_the_result_in_a_window_and_never_opens_the_file(homes, monkeypatch, tmp_path, capsys):
+    shown = []
+    monkeypatch.setattr(clients, '_show', lambda title, text: shown.append((title, text)), raising=False)
+    monkeypatch.setattr(clients.os, 'startfile', no_txt_program)
+    report = tmp_path / '결과/연결결과.txt'
+    assert clients.main(['--clients', '--report', str(report), '--show']) == 0
+    assert len(shown) == 1 and '연결 상태' in shown[0][0]
+    assert shown[0][1] == report.read_text(encoding='utf-8-sig') and 'Herdoca' in shown[0][1]
+    assert clients.main(['--clients', '--show']) == 0
+    assert len(shown) == 2 and 'Herdoca' in shown[1][1]
+    assert clients.main(['--clients', '--report', str(report)]) == 0
+    assert len(shown) == 2
+
+
+def test_guide_opens_the_file_and_says_where_it_is_when_windows_cannot(monkeypatch, tmp_path):
+    folder = tmp_path / '설치/python'
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(clients.sys, 'executable', str(folder / 'python.exe'))
+    guide = tmp_path / '설치/사용안내.txt'
+    opened, shown = [], []
+    monkeypatch.setattr(clients, '_show', lambda title, text: shown.append((title, text)), raising=False)
+    monkeypatch.setattr(clients.os, 'startfile', opened.append)
+    assert clients.main(['--guide']) == 0
+    assert opened == [guide] and not shown
+    monkeypatch.setattr(clients.os, 'startfile', no_txt_program)
+    assert clients.main(['--guide']) == 1
+    assert len(shown) == 1 and str(guide) in shown[0][1] and '1753' in shown[0][1]
+
+
+def test_the_server_entry_point_hands_the_guide_request_over(monkeypatch):
+    def started(**_):
+        raise AssertionError('the MCP server was started instead')
+
+    seen = []
+    monkeypatch.setattr(server.app, 'run', started)
+    monkeypatch.setattr(clients, 'main', lambda argv: seen.append(argv) or 0)
+    monkeypatch.setattr(server.sys, 'argv', ['kakao_mcp', '--guide'])
+    with pytest.raises(SystemExit) as stopped:
+        server.main()
+    assert stopped.value.code == 0 and seen == [['--guide']]
+
+
 def test_the_server_entry_point_hands_connection_requests_over(monkeypatch):
     seen = []
     monkeypatch.setattr(clients, 'main', lambda argv: seen.append(argv) or 0)

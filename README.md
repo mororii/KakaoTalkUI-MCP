@@ -4,7 +4,7 @@
 
 사람이 하듯 카카오톡 창을 읽고 누르는 방식(Windows 접근성 기능)으로 동작합니다. 카카오 서버에 따로 접속하지 않고, 로그인 정보나 카카오톡의 저장 파일을 건드리지 않습니다.
 
-버전 1.1.1 · 확인한 카카오톡 PC판: 26.10.0.492 (신형 Qt판, 한국어 화면)
+버전 1.1.2 · 확인한 카카오톡 PC판: 26.10.0.492 (신형 Qt판, 한국어 화면)
 
 카카오와 관계없는 비공식 프로그램입니다. 설치 파일은 [Releases](https://github.com/mororii/KakaoTalkUI-MCP/releases)에서 받습니다.
 
@@ -18,9 +18,9 @@
 
 ### 설치 파일로 (권장)
 
-1. `KakaoTalkUI-MCP-Setup-1.1.1.exe`를 실행합니다. 관리자 권한은 필요 없습니다.
+1. `KakaoTalkUI-MCP-Setup-1.1.2.exe`를 실행합니다. 관리자 권한은 필요 없습니다.
    서명이 없는 설치 파일이라 Windows가 막으면 [추가 정보] → [실행]을 누릅니다.
-2. "이 PC에 설치된 AI 도구에 연결"을 켜 둔 채로 설치하면, 설치된 도구(Herdoca, Hermes, Claude Code, Claude Desktop, Codex)를 찾아 연결하고 결과를 보여 줍니다.
+2. "이 PC에 설치된 AI 도구에 연결"을 켜 둔 채로 설치하면, 설치된 도구(Herdoca, Hermes, Claude Code, Claude Desktop, Codex)를 찾아 연결하고 결과를 설치 창에 보여 줍니다.
 3. AI 도구를 다시 시작합니다. (Herdoca·Claude Desktop은 프로그램을 껐다 켜고, Hermes·Claude Code·Codex는 새 대화부터 적용됩니다.)
 4. AI 도구에서 "카카오톡 상태 확인해줘"라고 하면 `kakao_health_check`가 실행됩니다.
 
@@ -28,7 +28,7 @@
 
 | 시작 메뉴 | 하는 일 |
 |---|---|
-| AI 도구에 연결 | AI 도구를 나중에 설치했을 때 다시 연결합니다. 결과가 글 파일로 열립니다 |
+| AI 도구에 연결 | AI 도구를 나중에 설치했을 때 다시 연결합니다. 결과가 창으로 뜹니다 |
 | 연결 상태 보기 | 도구별로 연결되어 있는지 보여 줍니다 |
 | 사용 안내 | 이 안내문 |
 | KakaoTalkUI MCP 제거 | AI 도구의 연결을 지우고 프로그램을 지웁니다 |
@@ -37,7 +37,7 @@
 
 ### 폴더째 복사해서 (설치 없이)
 
-`KakaoTalkUI-MCP-1.1.1-win64.zip`을 원하는 곳에 풀고 아래를 실행합니다.
+`KakaoTalkUI-MCP-1.1.2-win64.zip`을 원하는 곳에 풀고 아래를 실행합니다.
 
 ```
 C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --diagnose               동작 확인 ("running": true 면 정상)

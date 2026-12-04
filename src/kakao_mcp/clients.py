@@ -21,6 +21,7 @@ import tomllib
 from typing import Any
 
 SERVER_NAME = 'kakaotalkui'
+GUIDE_URL = 'https://github.com/mororii/KakaoTalkUI-MCP#readme'
 _NAMES = {'herdoca': 'Herdoca', 'hermes': 'Hermes', 'claude-code': 'Claude Code',
           'claude-desktop': 'Claude Desktop', 'codex': 'Codex'}
 _HERMES_LIKE = ('herdoca', 'hermes')
@@ -793,6 +794,24 @@ def _report(title: str, command: list[str], statuses: list[ClientStatus]) -> str
     return '\n'.join(lines) + '\n'
 
 
+def _show(title: str, text: str) -> None:
+    """Show text in a plain message box. Opening a .txt file instead depends on the PC's program for .txt
+    files, and where Windows cannot start that program nothing appears (or setup reports error 1753)."""
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, text, f'KakaoTalkUI MCP - {title}', 0x40 | 0x10000)  # information, in front
+
+
+def _open_guide() -> int:
+    guide = install_folder() / '사용안내.txt'
+    try:
+        os.startfile(guide)
+    except OSError as error:
+        _show('사용 안내', f'사용 안내 파일을 여는 프로그램을 Windows가 실행하지 못했습니다 (오류 {error.winerror}).\n\n'
+                           f'파일: {guide}\n\n이 파일을 다른 프로그램으로 열거나 아래 주소의 안내를 보십시오.\n{GUIDE_URL}')
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog='python -m kakao_mcp', description='AI 도구에 KakaoTalkUI MCP를 연결합니다.')
     action = parser.add_mutually_exclusive_group(required=True)
@@ -800,12 +819,15 @@ def main(argv: list[str]) -> int:
     action.add_argument('--connect', nargs='+', metavar='TOOL',
                         help='연결할 도구: ' + ', '.join(_NAMES) + ' 또는 all-detected')
     action.add_argument('--disconnect', nargs='+', metavar='TOOL', help='연결을 지울 도구 또는 all')
+    action.add_argument('--guide', action='store_true', help='사용 안내를 엽니다')
     parser.add_argument('--herdoca-home', type=Path, help='Herdoca 설정 폴더(config.yaml 이 있는 곳)')
     parser.add_argument('--hermes-home', type=Path, help='Hermes 설정 폴더')
     parser.add_argument('--only-ours', action='store_true', help='이 설치본을 가리키는 연결만 지웁니다')
     parser.add_argument('--report', type=Path, help='결과를 한국어 글 파일로도 씁니다')
-    parser.add_argument('--show', action='store_true', help='--report 로 쓴 파일을 바로 엽니다')
+    parser.add_argument('--show', action='store_true', help='결과를 창으로 보여 줍니다')
     options = parser.parse_args(argv)
+    if options.guide:
+        return _open_guide()
     homes = {'herdoca': options.herdoca_home, 'hermes': options.hermes_home}
     command = server_command()
     chosen = options.connect or options.disconnect or []
@@ -830,11 +852,12 @@ def main(argv: list[str]) -> int:
                 status = unregister(status.id, homes.get(status.id), only_ours=options.only_ours)
                 failed = failed or (status.registered and '그대로' not in status.detail)
             statuses.append(status)
+    text = _report(title, command, statuses)
     if options.report:
         options.report.parent.mkdir(parents=True, exist_ok=True)
-        options.report.write_text(_report(title, command, statuses), encoding='utf-8-sig')
-        if options.show:
-            os.startfile(options.report)  # the Start menu shortcuts run without a console: show the result
+        options.report.write_text(text, encoding='utf-8-sig')
+    if options.show:
+        _show(title, text)  # the Start menu shortcuts run without a console: show the result
     if sys.stdout is not None:
         print(json.dumps({'command': command, 'clients': [asdict(status) for status in statuses]},
                          ensure_ascii=False, indent=2))

@@ -622,7 +622,7 @@ def main():
     if sys.argv[1:] == ["--version"]:
         print(__version__)
         return
-    if sys.argv[1:2] and sys.argv[1] in ("--clients", "--connect", "--disconnect"):
+    if sys.argv[1:2] and sys.argv[1] in ("--clients", "--connect", "--disconnect", "--guide"):
         from . import clients
         raise SystemExit(clients.main(sys.argv[1:]))
     if sys.argv[1:] == ["--diagnose"]:
