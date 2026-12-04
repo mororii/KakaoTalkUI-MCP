@@ -225,7 +225,8 @@ def test_old_client_send_looks_for_the_new_bubble_and_reports_when_it_is_missing
 def test_tool_list_is_the_working_set():
     names = {tool.name for tool in asyncio.run(server.app.list_tools())}
     assert names == {
-        'kakao_health_check', 'kakao_list_open_rooms', 'kakao_list_chats', 'kakao_list_friends', 'kakao_search',
+        'kakao_health_check', 'kakao_self_check', 'kakao_list_open_rooms', 'kakao_list_chats', 'kakao_list_friends',
+        'kakao_search',
         'kakao_open_room', 'kakao_close_room', 'kakao_list_participants', 'kakao_read_messages',
         'kakao_save_messages', 'kakao_extract_links', 'kakao_download_images', 'kakao_download_files',
         'kakao_send_message', 'kakao_send_bulk',

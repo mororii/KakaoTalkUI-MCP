@@ -57,7 +57,7 @@ def call(action, **arguments):
             # A walk of the virtualized list: about 0.4 s per page of ten rows.
             limit = arguments.get('limit')
             timeout = min(180, 20 + limit // 4) if limit else 180
-        elif action in {'health', 'rooms', 'read', 'chats', 'close', 'inspect', 'search'}:
+        elif action in {'health', 'rooms', 'read', 'chats', 'close', 'inspect', 'search', 'room_check'}:
             timeout = 10
         else:
             timeout = 20

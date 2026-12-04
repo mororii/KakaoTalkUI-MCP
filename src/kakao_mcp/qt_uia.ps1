@@ -624,6 +624,27 @@ function Main {
  if($w.Count -ne 1){throw 'KakaoTalk main window not found'}
  $w[0]
 }
+function TypingBoxes($w){
+ # One answer for each box to type in that the window shows: is it a password box?
+ $edit=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+ @($w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$edit) | ForEach-Object {[bool]$_.Current.IsPassword})
+}
+function LockScreen($w){
+ # Lock mode shows boxes for the lock code and nothing else to type in. (The sign-in screen has an
+ # account box as well; the ordinary window has no box, or a search box.)
+ $boxes=@(TypingBoxes $w)
+ $boxes.Count -gt 0 -and @($boxes | Where-Object {-not $_}).Count -eq 0
+}
+function LockFailure {
+ # What to answer when a request failed while KakaoTalk is locked. Nothing once a message has gone out.
+ if($script:dispatched){return $null}
+ try {
+  if(LockScreen (Main)){
+   return @{code='kakaotalk_locked';error='KakaoTalk is in lock mode. Enter the lock code in the KakaoTalk window, then try again.'}
+  }
+ } catch {}
+ $null
+}
 function Room($name) {
  $w = if('KakaoUia' -as [type]){@([KakaoUia]::FindChatWindows([int]$request.process_id,$name))}else{@(Windows | Where-Object {$_.Current.ClassName -match 'ChatWindow' -and $_.Current.Name -ceq $name})}
  if($w.Count -ne 1){throw "Expected one open chat named '$name'; found $($w.Count)"}
@@ -1209,6 +1230,27 @@ function MediaLabel([string]$core,[bool]$photo,[bool]$video,[bool]$file,[string]
  }
  $found
 }
+function RowSender($row,[string]$text){
+ # Who sent a message row, from its label ("[sender, ]content") and the text of its bubble: sender is
+ # $null for my own message. known=$false when the label and the text do not fit.
+ # The label's content is the bubble's text, with the words KakaoTalk adds for a screen reader:
+ # "멘션 됨" after a mentioned name, and "이모티콘" before the text when an emoticon comes with it.
+ $plain={param($s) ([string]$s).Replace(' 멘션 됨','')}
+ # The unread count is tried both taken off and left on, in case the message itself ends like one.
+ foreach($core in $row.core,$row.full){
+  $pairs=@(@($core,$text),@($core,('이모티콘 '+$text)))
+  if($text.Contains('@')){
+   $pairs+=,@((& $plain $core),(& $plain $text))
+   $pairs+=,@((& $plain $core),('이모티콘 '+(& $plain $text)))
+  }
+  foreach($pair in $pairs){
+   $label=[string]$pair[0];$content=[string]$pair[1]
+   if($label -ceq $content){return @{known=$true;sender=$null}}
+   if($label.EndsWith(', '+$content,[StringComparison]::Ordinal)){return @{known=$true;sender=$label.Substring(0,$label.Length-$content.Length-2)}}
+  }
+ }
+ @{known=$false;sender=$null}
+}
 function Messages($items) {
  $messages=@(); $date=$null
  $aeType='System.Windows.Automation.AutomationElement' -as [type]
@@ -1229,12 +1271,11 @@ function Messages($items) {
   $bodies=@($bp.Bodies)
   $outgoing=$null
   if($bodies.Count){
-   $text=$bodies -join "`n"
-   # The unread count is tried both taken off and left on, in case the message itself ends like one.
-   foreach($core in $row.core,$row.full){
-    if($core -ceq $text){$outgoing=$true;break}
-    if($core.EndsWith(', '+$text,[StringComparison]::Ordinal)){$sender=$core.Substring(0,$core.Length-$text.Length-2);$outgoing=$false;break}
-   }
+   # The bubble writes a line break as a paragraph or line separator; the row label, and everyone
+   # who reads the text, as a line feed.
+   $text=($bodies -join "`n").Replace([string][char]0x2029,"`n").Replace([string][char]0x2028,"`n")
+   $side=RowSender $row $text
+   if($side.known){$sender=$side.sender;$outgoing=($null -eq $side.sender)}
   }
   $photo=[bool]$bp.Photo
   $file=[bool]$bp.File
@@ -1660,9 +1701,9 @@ public static class KakaoMsg {
   }
   return true;
  }
- // Backspace (8) or End (0x23) pressed and released as messages.
+ // Backspace (8), Tab (9), End (0x23) or Down (0x28) pressed and released as messages.
  public static bool Tap(IntPtr h,int key,int count){
-  int scan=key==8?0x0E:0x4F,extended=key==8?0:1<<24;
+  int scan=key==8?0x0E:key==9?0x0F:key==0x28?0x50:0x4F,extended=(key==8||key==9)?0:1<<24;
   IntPtr down=new IntPtr((scan<<16)|extended|1),up=new IntPtr(unchecked((int)(0xC0000001u|(uint)(scan<<16)|(uint)extended)));
   for(int i=0;i<count;i++){
    if(!PostMessageW(h,0x0100,new IntPtr(key),down)||!PostMessageW(h,0x0101,new IntPtr(key),up))return false;
@@ -1889,6 +1930,99 @@ function EnterDraft($field,[string]$text){
  # behind another program).
  if((InFront (OwnWindow $field)) -or -not (TypeInto $field $text)){(Value $field).SetValue($text)}
  if([string](Value $field).Current.Value -cne $text){throw 'Input verification failed'}
+}
+function MentionList($w){
+ @(Children $w | Where-Object {$_.Current.ClassName -like 'MentionSuggestionList*'}) | Select-Object -First 1
+}
+function MentionName([string]$label){
+ # A member's name as a row of the mention list shows it: KakaoTalk puts a mark in front of some.
+ $label -replace '^(?:나|방장|부방장), ',''
+}
+function MentionFilter([string]$name){
+ # The start of the name that can be typed after '@' to narrow the list: up to the first blank or
+ # character that cannot be typed.
+ $end=0
+ foreach($c in $name.ToCharArray()){
+  if([char]::IsWhiteSpace($c) -or [char]::IsSurrogate($c) -or [char]::IsControl($c) -or $c -eq '@'){break}
+  $end++
+ }
+ $name.Substring(0,$end)
+}
+function MentionMiss([int]$count){
+ # Not exactly one member of that name. The failure gets a code of its own: by its message alone it
+ # would be taken for a room that was not found.
+ $script:failure=@{code=$(if($count){'member_ambiguous'}else{'member_not_found'})}
+ throw "Expected one exact mention candidate; found $count"
+}
+function MentionRows($list){
+ # The members the list shows, top row first.
+ @(Children $list | Where-Object {$_.Current.Name} | Sort-Object {$_.Current.BoundingRectangle.Top})
+}
+function PostedMention($w,$field,[string]$name){
+ # Put the mention of $name into the empty message box with window messages alone: '@' opens the
+ # member list, the start of the name typed after it narrows the list, Down moves to the member and
+ # Tab takes it. (A click posted to the list does nothing.) $false, with the box left empty, when the
+ # box does not take a typed '@': the caller then uses the real keyboard. Throws when no list opens
+ # or the name is not exactly one member's.
+ $hwnd=OwnWindow $field
+ if($hwnd -eq [IntPtr]::Zero -or -not (Press $field)){return $false}   # the press puts the caret in the box
+ Start-Sleep -Milliseconds 200
+ $value=Value $field
+ $list=$null
+ for($try=0;$try -lt 2;$try++){
+  if(-not (PostText $hwnd '@')){return $false}
+  $list=WaitFor {MentionList $w} 2000
+  if($list){break}
+  $arrived=([string]$value.Current.Value -ceq '@')
+  if(-not (TypeInto $field '')){throw 'Chat draft changed'}
+  if(-not $arrived){return $false}
+  # The '@' is in the box and no list came. Now and then the first '@' typed into a room opens
+  # none, so it is typed once more; the real keyboard would not open a list either.
+ }
+ if(-not $list){throw 'The mention list did not open in this room (a mention needs a group chat)'}
+ $start=MentionFilter $name
+ if($start.Length -and -not (PostText $hwnd $start)){[void](TypeInto $field '');throw 'Input verification failed'}
+ # The list follows the typing a moment later: read it until two looks in a row show the same rows.
+ $rows=@();$seen=$null
+ $deadline=[DateTime]::UtcNow.AddMilliseconds(2000)
+ while($true){
+  Start-Sleep -Milliseconds 100
+  $list=MentionList $w
+  $rows=@(if($list){MentionRows $list})
+  $now=@($rows | ForEach-Object {$_.Current.Name}) -join "`n"
+  if(([string]$value.Current.Value -ceq '@'+$start -and $now -ceq $seen) -or [DateTime]::UtcNow -ge $deadline){break}
+  $seen=$now
+ }
+ $found=@($rows | Where-Object {(MentionName $_.Current.Name) -ceq $name})
+ if($found.Count -ne 1){
+  [void](TypeInto $field '')
+  MentionMiss $found.Count
+ }
+ $steps=[array]::IndexOf($rows,$found[0])
+ if($steps -gt 0){[void](PostKey $hwnd 0x28 $steps);Start-Sleep -Milliseconds (60*$steps)}
+ [void](PostKey $hwnd 9 1)
+ $token='@'+$name+' '
+ $deadline=[DateTime]::UtcNow.AddMilliseconds(1500)
+ while(([string]$value.Current.Value -cne $token -or (MentionList $w)) -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 40}
+ if([string]$value.Current.Value -cne $token -or (MentionList $w)){
+  [void](TypeInto $field '')
+  throw 'Selected mention token could not be verified'
+ }
+ $true
+}
+function TypeAfter($field,[string]$text){
+ # Type $text after what the field holds. (A mention token must stay as it is, and setting the value
+ # would turn it into plain text.) $false, with nothing typed, when the text cannot be typed.
+ if(-not (CanType $text)){return $false}
+ $hwnd=OwnWindow $field
+ if($hwnd -eq [IntPtr]::Zero){return $false}
+ $value=Value $field
+ $whole=[string]$value.Current.Value+$text
+ if(-not (PostText $hwnd $text.Replace("`n",[string][char]0x2029))){throw 'Input verification failed'}
+ $deadline=[DateTime]::UtcNow.AddMilliseconds(600+$text.Length*3)
+ while([string]$value.Current.Value -cne $whole -and [DateTime]::UtcNow -lt $deadline){Start-Sleep -Milliseconds 20}
+ if([string]$value.Current.Value -cne $whole){throw 'Input verification failed'}
+ $true
 }
 function OpenRowByMessage($w,$find,$lookup){
  # Two tries: now and then a double click lands while the result list is still moving and opens
@@ -2149,6 +2283,10 @@ function LastRowIs($w,[string]$kind,[string]$name){
  if($kind -eq 'image'){return [bool]($last.is_photo -or $last.is_video)}
  [bool]$last.is_file -and ([string]$last.text).Contains($name)
 }
+function FileButtons($w){
+ # The room's own button that opens the file dialog, while it can be pressed.
+ @(Children $w | Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and $_.Current.Name -in '파일 전송','파일전송','Send File','File Transfer','Send file'})
+}
 function SendFileQt {
  # Room's own file button -> Windows file dialog -> KakaoTalk's confirm window -> new bubble.
  $w=FileRoom
@@ -2162,7 +2300,7 @@ function SendFileQt {
  if(@([KakaoUia]::FindByClassPrefix($w,'FileTransferWindow')).Count){throw 'Close the existing file preview before attaching'}
  ShowQuietly $hwnd
  $before=FileBubbleCount $w $kind $name
- $buttons=@(Children $w | Where-Object {$_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and $_.Current.Name -in '파일 전송','파일전송','Send File','File Transfer','Send file'})
+ $buttons=@(FileButtons $w)
  if($buttons.Count -ne 1){throw 'File button not found in the room'}
  $box=$buttons[0].Current.BoundingRectangle
  if(-not [KakaoMsg]::PostClick($hwnd,[int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))){throw 'Could not press the file button'}
@@ -2560,6 +2698,7 @@ function SaveMedia($w,$request){
  $budget=if($request.budget_ms){[int]$request.budget_ms}else{240000}
  $clock=[Diagnostics.Stopwatch]::StartNew()
  $posts=@();$saved=0;$handled=0;$failures=0;$unmatched=0;$complete=$false;$scrolled=$false;$stopped=$null
+ $passed=0;$passedLast=$null
  $rows=@(LogRows (LogSpans (LogEntries $w) $band $true))
  try {
   if($target){
@@ -2592,6 +2731,8 @@ function SaveMedia($w,$request){
     if($skip -gt 0 -and $next.kind -in $kinds){
      # Already saved by an earlier call for the same day.
      $skip--;$edge=if($down){$next.bottom}else{$next.top};$shift=0
+     # How many were passed over and which one last: the caller checks they are the ones it saved.
+     $passed++;$passedLast=@{kind=$next.kind;time=$next.time;count=$next.count}
      continue
     }
     # The place to press must be well inside the clickable part of the window: a row that has only
@@ -2652,7 +2793,8 @@ function SaveMedia($w,$request){
    [void][KakaoMsg]::Nudge($band.hwnd)
   }
  }
- $result=@{posts=$posts;complete=$complete;handled=$handled;elapsed_ms=$clock.ElapsedMilliseconds}
+ $result=@{posts=$posts;complete=$complete;handled=$handled;skipped=$passed;elapsed_ms=$clock.ElapsedMilliseconds}
+ if($passedLast){$result.skipped_last=$passedLast}
  if($stopped){$result.stopped=$stopped}
  # A scroll after which no row could be matched with the look before: rows may have passed unseen.
  if($unmatched){$result.unmatched_scrolls=$unmatched}
@@ -2768,7 +2910,7 @@ function RunRequest($request) {
  # back behind the program the user is in (see KakaoMsg.Guard).
  if('KakaoMsg' -as [type]){
   [void][KakaoMsg]::Unguard()
-  if(-not $request.focus -and ($request.action -in 'open','send','download','search','read','chats','friends','close' -or
+  if(-not $request.focus -and ($request.action -in 'open','send','mention','download','search','read','chats','friends','close' -or
      ($request.qt -and $request.action -in 'file','participants'))){
    [KakaoMsg]::Guard($previousWindow,[int]$request.process_id)
   }
@@ -2825,7 +2967,14 @@ function RunRequest($request) {
    @{sent=$true;confirmation='verified_photo_preview_closed'}
   }
   'file' {SendFile}
-  'health' { $w=Main; @{running=$true;hwnd=$w.Current.NativeWindowHandle;pid=$request.process_id} }
+  'health' { $w=Main; @{running=$true;hwnd=$w.Current.NativeWindowHandle;pid=$request.process_id;locked=[bool](LockScreen $w)} }
+  'room_check' {
+   # Which parts of an open room can be found. Nothing is pressed or typed.
+   $w=ReadyRoom $request.room
+   @{message_box=(@([KakaoUia]::FindByClassPrefix($w,'TextObjectTextArea')).Count -eq 1)
+     file_button=(@(FileButtons $w).Count -eq 1)
+     rows=@(ChatItems $w).Count}
+  }
   'rooms' {
    if('KakaoUia' -as [type]){
     @{rooms=@([KakaoUia]::GetRooms([int]$request.process_id) | ForEach-Object {@{title=$_.Title;hwnd=$_.Hwnd}})}
@@ -3087,30 +3236,41 @@ function RunRequest($request) {
    SaveMedia $w $request
   }
   'mention' {
-   $w=ReadyRoom $request.room; Front $w; $i=InputBox $w; $v=Value $i
+   $w=ReadyRoom $request.room; $i=InputBox $w; $v=Value $i
    AssertRoomReady $w
    if($v.Current.Value){throw 'Chat has an existing draft'}
-   ActivateMention $i
-   $list=Children $w | Where-Object {$_.Current.ClassName -like 'MentionSuggestionList*'} | Select-Object -First 1
-   $candidates=@(if($list){Children $list | Where-Object {$_.Current.Name -ceq $request.mention -or $_.Current.Name -cmatch ('^(?:나|방장|부방장), '+[regex]::Escape($request.mention)+'$')}})
-   if($candidates.Count -ne 1){throw "Expected one exact mention candidate; found $($candidates.Count)"}
-   Click $candidates[0]
-   Key 9
-   Start-Sleep -Milliseconds 250
-   $w=Room $request.room; $i=InputBox $w; $v=Value $i
-   $selected=(Value (InputBox $w)).Current.Value
-   $popup=Children $w | Where-Object {$_.Current.ClassName -like 'MentionSuggestionList*'}
    $prefix='@'+$request.mention+' '
-   if($popup -or $selected -cne $prefix){throw 'Selected mention token could not be verified'}
-   PasteText $i $request.text
-   if(Children $w | Where-Object {$_.Current.ClassName -like 'ClipboardImageWindow*'}){throw 'Image preview is open in target room'}
-   AssertRoomReady $w
-   $button=SendButton $w
-   AssertDraft $i ($prefix+$request.text)
+   try {
+    # With window messages when KakaoTalk takes them: the room stays behind the program in use.
+    # Otherwise the room comes to the front and the real keyboard picks the member.
+    if(-not (PostedMention $w $i $request.mention)){
+     Front $w
+     ActivateMention $i
+     $list=MentionList $w
+     $candidates=@(if($list){Children $list | Where-Object {(MentionName $_.Current.Name) -ceq $request.mention}})
+     if($candidates.Count -ne 1){MentionMiss $candidates.Count}
+     Click $candidates[0]
+     Key 9
+     Start-Sleep -Milliseconds 250
+     $w=Room $request.room; $i=InputBox $w
+     if((MentionList $w) -or (Value $i).Current.Value -cne $prefix){throw 'Selected mention token could not be verified'}
+    }
+    # Text with an emoji or '@' cannot be typed: it is pasted, which needs the room in front.
+    if(-not (TypeAfter $i $request.text)){Front $w; PasteText $i $request.text}
+    if(Children $w | Where-Object {$_.Current.ClassName -like 'ClipboardImageWindow*'}){throw 'Image preview is open in target room'}
+    AssertRoomReady $w
+    $button=SendButton $w
+    AssertDraft $i ($prefix+$request.text)
+   } catch {
+    # Nothing was sent: take out what was typed, so that the next send does not meet a draft.
+    try {[void](TypeInto (InputBox (Room $request.room)) '')} catch {}
+    throw
+   }
    if($request.preview){@{ready=$true};break}
    $null=Room $request.room
    $script:dispatched=$true
-   Invoke $button; Start-Sleep -Milliseconds 500
+   PressOrInvoke $button
+   $null=WaitFor {if(-not (Value (InputBox $w)).Current.Value){$true}} 1500
    if((Value (InputBox $w)).Current.Value){throw 'Mention send outcome uncertain; do not retry automatically'}
    @{sent=$true}
   }
@@ -3233,7 +3393,10 @@ function RunRequest($request) {
  @{success=$true;data=$result} | ConvertTo-Json -Depth 32 -Compress
 } catch {
  $message=$_.Exception.Message
+ $locked=LockFailure
+ if($locked){$message=$locked.error}
  $code=if($script:dispatched){'send_unconfirmed'}
+       elseif($locked){$locked.code}
        elseif($message -match 'multiple|ambiguous|found (?:[2-9]|[1-9][0-9]+)\b'){ 'room_ambiguous' }
        elseif($message -match 'existing draft'){ 'draft_exists' }
        elseif($message -match 'window changed|room changed'){ 'room_changed' }

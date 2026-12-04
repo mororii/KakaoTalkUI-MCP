@@ -187,7 +187,7 @@ def main():
           arguments=[row['arguments'][:60] for row in links.values() if row and row['arguments']])
     check(len(uninstall_entries(display)) == 1, 'install: listed once under Windows installed apps')
     health = asyncio.run(stdio(app / 'python' / 'pythonw.exe'))
-    check(health['tools'] == 21 and health['running'] is True, 'installed server: connects without a console, lists 21 tools, health check runs', **health)
+    check(health['tools'] == 22 and health['running'] is True, 'installed server: connects without a console, lists 22 tools, health check runs', **health)
 
     # 2. the same installer again while an AI tool has the server running
     server = subprocess.Popen([str(app / 'python' / 'pythonw.exe'), '-m', 'kakao_mcp'], stdin=subprocess.PIPE,

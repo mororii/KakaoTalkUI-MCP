@@ -4,7 +4,7 @@
 
 사람이 하듯 카카오톡 창을 읽고 누르는 방식(Windows 접근성 기능)으로 동작합니다. 카카오 서버에 따로 접속하지 않고, 로그인 정보나 카카오톡의 저장 파일을 건드리지 않습니다.
 
-버전 1.2.0 · 확인한 카카오톡 PC판: 26.10.0.492 (신형 Qt판, 한국어 화면)
+버전 1.3.0 · 확인한 카카오톡 PC판: 26.10.0.492 (신형 Qt판, 한국어 화면)
 
 카카오와 관계없는 비공식 프로그램입니다. 설치 파일은 [Releases](https://github.com/mororii/KakaoTalkUI-MCP/releases)에서 받습니다.
 
@@ -18,7 +18,7 @@
 
 ### 설치 파일로 (권장)
 
-1. `KakaoTalkUI-MCP-Setup-1.2.0.exe`를 실행합니다. 관리자 권한은 필요 없습니다.
+1. `KakaoTalkUI-MCP-Setup-1.3.0.exe`를 실행합니다. 관리자 권한은 필요 없습니다.
    서명이 없는 설치 파일이라 Windows가 막으면 [추가 정보] → [실행]을 누릅니다.
 2. "이 PC에 설치된 AI 도구에 연결"을 켜 둔 채로 설치하면, 설치된 도구(Herdoca, Hermes, Claude Code, Claude Desktop, Codex)를 찾아 연결하고 결과를 설치 창에 보여 줍니다.
 3. AI 도구를 다시 시작합니다. (Herdoca·Claude Desktop은 프로그램을 껐다 켜고, Hermes·Claude Code·Codex는 새 대화부터 적용됩니다.)
@@ -37,7 +37,7 @@
 
 ### 폴더째 복사해서 (설치 없이)
 
-`KakaoTalkUI-MCP-1.2.0-win64.zip`을 원하는 곳에 풀고 아래를 실행합니다.
+`KakaoTalkUI-MCP-1.3.0-win64.zip`을 원하는 곳에 풀고 아래를 실행합니다.
 
 ```
 C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --diagnose               동작 확인 ("running": true 면 정상)
@@ -60,7 +60,8 @@ C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --disconnect all         연�
 
 | 도구 | 하는 일 | 걸리는 시간 |
 |---|---|---|
-| `kakao_health_check` | 카카오톡 실행 여부와 버전 | 1초 안쪽 |
+| `kakao_health_check` | 카카오톡 실행 여부와 버전, 잠금모드인지(`locked`) | 1초 안쪽 |
+| `kakao_self_check` | 주요 기능을 한 번씩 해 보고 안 되는 부분을 알려 줌. 아무것도 보내지 않음 | 약 9초 |
 | `kakao_search` | 이름으로 대화방·친구 찾기 | 1~2초 |
 | `kakao_list_chats` | 최근 대화방 목록(마지막 글, 시각). `all_chats=true`면 전체 | 20개 약 3초, 전체 713개 약 30초 |
 | `kakao_list_friends` | 친구 전체 목록 | 837행 약 26초 |
@@ -70,12 +71,12 @@ C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --disconnect all         연�
 | `kakao_read_messages` | 대화 읽기. 보낸 사람·글·날짜로 거르기 | 지금 보이는 약 10개는 1초 안쪽, 30개 1~4초, 이틀 전 하루치 약 8초 |
 | `kakao_save_messages` | 대화 내용을 글 파일(.txt)로 저장 | 읽기와 같음 |
 | `kakao_extract_links` | 대화에 올라온 주소 모으기 | 읽기와 같음 |
-| `kakao_download_images` | 대화방 사진 저장. 날짜를 주면 그날 올라온 사진 전부 | 낱장 2~4초, 묶음은 한 장에 약 0.3초 (이틀 전 하루치 183장 60초) |
+| `kakao_download_images` | 대화방 사진 저장. 날짜를 주면 그날 올라온 사진 전부, `new_only=true`면 지난번 뒤에 올라온 것만 | 낱장 2~4초, 묶음은 한 장에 약 0.3초 (이틀 전 하루치 183장 60초) |
 | `kakao_download_files` | 대화방에 올라온 파일 저장 | 하나에 2~8초 |
 | `kakao_send_message` | 글 보내기 | 1~2초 |
 | `kakao_send_bulk` | 같은 글을 여러 방에 차례로 보내기 | 방마다 1~3초 |
 | `kakao_send_file` / `kakao_send_image` | 파일 / 사진 보내기 (전체 경로) | 하나에 약 2초 |
-| `kakao_send_mention` | 단체방에서 한 사람을 @로 불러 보내기 | - |
+| `kakao_send_mention` | 단체방에서 한 사람을 @로 불러 보내기 | 약 2.5초 (4명 방에서 한 번 잰 값) |
 | `kakao_start_monitor` / `kakao_get_monitor_events` / `kakao_stop_monitor` | 대화방에 낱말이 올라오는지 지켜보기 | 3초 이상 간격으로 확인 |
 
 전체 목록 두 가지는 한 번 읽으면 10분 동안 보관해 두고 바로 돌려줍니다(`refresh=true`면 다시 읽음).
@@ -103,6 +104,7 @@ C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --disconnect all         연�
 - `date`를 주면 그날 올라온 사진을 전부 받습니다. 묶어 보낸 사진은 "묶음사진 전체 저장"으로 한 번에 받고, 메시지에 적힌 장수와 받은 파일 수를 견줍니다(`posts`의 `photo_count`와 `files`).
 - 파일 이름은 `날짜_시각_보낸이_번호`입니다. `layout="folders"`면 `날짜\시각_보낸이\` 폴더로 나누고(같은 사람이 5분 안에 이어 올린 것은 한 폴더), 날짜 폴더에 **`사진목록.csv`**(게시일·게시시각·보낸이·폴더·파일명·크기·촬영일시·같은 사진 표시)와 **`사진모음.html`**(작게 모아 보기, 누르면 원본)을 만듭니다.
 - 하루치가 많아 `time_limit_sec`(기본 90초) 안에 못 끝내면 `complete=false`와 `next_skip_posts`를 돌려줍니다. 같은 폴더로 `skip_posts=next_skip_posts`를 주어 다시 부르면 이어서 받습니다.
+- `new_only=true`를 주면 같은 방을 같은 폴더로 지난번에 받은 뒤에 올라온 사진만 받습니다. 처음에는 `date`의 날(없으면 오늘)을 받고, 그다음부터 날짜 없이 부르면 그 뒤의 날들을 오늘까지 차례로 받습니다(`days`에 날마다 받은 수). `complete=false`면 같은 인자로 다시 부릅니다. 어디까지 받았는지는 저장 폴더의 `.kakaotalkui-saved.json`에 있으니 지우지 마십시오(지우면 그날을 처음부터 다시 받습니다). "매일 저녁 현장 사진을 날짜 폴더로 정리" 같은 되풀이 작업에 씁니다. 새 사진이 없어도 그날 대화를 처음부터 훑으므로 대화가 많은 날은 10~25초가 걸립니다.
 - 같은 사진을 두 메시지로 올린 것은 지우지 않고 둘 다 받습니다(사진목록에 같은 사진이라고 표시).
 - 동영상은 받지 않고 개수만 알려 줍니다(`videos_not_saved`).
 - 기본 저장 위치는 문서 폴더의 `KakaoMCP_Images\방 이름`입니다.
@@ -120,7 +122,8 @@ C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --disconnect all         연�
 초당 25타로 계속 치는 시험 프로그램으로 잰 값입니다. 방 열기·읽기·찾기·글 세 가지·파일 보내기·참가자 보기를 한 바퀴 도는 동안 686타 중 2타가 빠졌습니다(1.1.2는 700타 중 140타).
 
 - 도구가 일하는 도중에 직접 카카오톡 창을 누르면(마우스, Alt, Windows 키) 그 호출이 끝날 때까지는 돌려보내지 않습니다. 호출이 끝날 때 한 번 원래 창으로 돌아갑니다.
-- 멘션 보내기와 `complete` 읽기는 방이 앞으로 나오고 진짜 키보드와 클립보드를 씁니다.
+- 멘션 보내기도 창 메시지로 합니다(`@`를 쳐서 뜨는 목록에서 이름을 골라 넣음). 다만 보낼 글에 그림 글자(이모지)나 `@`가 들어 있으면 그 글은 붙여넣기로 넣으므로 방이 앞으로 나오고 클립보드를 씁니다.
+- `complete` 읽기는 방이 앞으로 나오고 진짜 키보드와 클립보드를 씁니다.
 
 **화면에 보이는 것.**
 
@@ -132,9 +135,10 @@ C:\KakaoTalkUI-MCP\python\python.exe -m kakao_mcp --disconnect all         연�
 
 ## 한계
 
-- 카카오톡 화면 구조에 맞춰 만든 것이라, **카카오톡이 업데이트되어 화면이 바뀌면 일부 기능이 멈출 수 있습니다.** 그때는 `--diagnose`와 `kakao_health_check`의 버전을 먼저 확인합니다.
+- 카카오톡 화면 구조에 맞춰 만든 것이라, **카카오톡이 업데이트되어 화면이 바뀌면 일부 기능이 멈출 수 있습니다.** 그때는 `kakao_self_check`로 어느 부분이 안 되는지 확인합니다(보내기와 멘션은 이 점검이 해 보지 않습니다).
+- 카카오톡이 잠금모드이면 상태 확인만 되고 다른 도구는 `kakaotalk_locked`로 답합니다(열려 있는 방 목록은 0개로 나옵니다). 암호는 카카오톡 창에 직접 입력해야 합니다.
 - 한국어 화면 기준입니다. 영어 화면은 탭 이름 등 일부만 맞춰 두었습니다.
-- 멘션 보내기는 실제 단체방에서 확인하지 못했습니다.
+- 멘션은 4명 단체방에서 나 자신을 부르는 글 한 번으로 확인했습니다. 다른 사람을 부르는 것, 사람이 많은 방, 그림 글자가 든 글의 멘션은 확인하지 못했습니다. `mention_name`은 방의 멘션 목록에 보이는 이름과 정확히 같아야 하고, 같은 이름이 둘이면 보내지 않습니다(`member_ambiguous`).
 - 타자를 치는 중에 키가 빠지는지는 시험 프로그램으로만 쟀습니다. 한글을 조합해 입력하는 도중과 다른 PC에서는 확인하지 못했습니다.
 - 구형(Qt 이전) 카카오톡용 코드는 남아 있지만 이번 판에서 실제로 돌려 보지 못했습니다. 친구 목록, 이름 찾기, 날짜로 읽기, 사진·파일 저장은 신형에서만 됩니다.
 - 이틀 전 사진을 받을 때 그날까지 올라가는 데 약 10초가 걸렸습니다. 더 오래된 날짜일수록 올라가는 시간이 늘어납니다. 몇 주 이상 지난 날짜는 확인하지 못했습니다.
@@ -170,7 +174,7 @@ python tools/build_installer.py   # 설치 파일 -> dist/KakaoTalkUI-MCP-Setup-
 
 | 파일 | 맡은 일 |
 |---|---|
-| `src/kakao_mcp/server.py` | MCP 도구 21개 |
+| `src/kakao_mcp/server.py` | MCP 도구 22개 |
 | `src/kakao_mcp/delivery.py` | 방 열기와 보내기, 결과 정리 |
 | `src/kakao_mcp/saving.py` | 저장한 사진·파일 정리(이름, 폴더, 사진목록, 대화 글 파일) |
 | `src/kakao_mcp/clients.py` | AI 도구 연결 (`--connect`, `--disconnect`, `--clients`) |

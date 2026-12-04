@@ -5,7 +5,9 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from functools import wraps
 from pathlib import Path
@@ -75,7 +77,8 @@ def _qt():
 
 @tool
 def kakao_health_check() -> Dict:
-    """Check that KakaoTalk is running on this PC and report its version and the open chat rooms count."""
+    """Check that KakaoTalk is running on this PC and report its version, whether it is in lock mode
+    ("locked") and the open chat rooms count."""
     from . import qt_controller, controller as legacy
     report = {"mcp_version": __version__}
     impl = qt_controller if qt_controller.available() else legacy
@@ -98,6 +101,14 @@ def kakao_health_check() -> Dict:
             handle.Close()
     except Exception as error:  # the version is only extra information
         report["version_error"] = str(error)
+    if impl is qt_controller:
+        try:
+            report["locked"] = bool(qt_controller.call("health").get("locked"))
+            if report["locked"]:
+                report["message"] = ("KakaoTalk is in lock mode. Enter the lock code in the KakaoTalk window; "
+                                     "the other tools do not work until then.")
+        except Exception as error:  # the lock state is only extra information
+            report["lock_check_error"] = str(error)
     report["open_room_count"] = len(impl.list_chat_windows())
     return report
 
@@ -237,6 +248,125 @@ def kakao_search(query: str) -> Dict:
         else:
             results.append({"type": "other", "label": label, "section": entry.get("section")})
     return {"message": f"Found {len(results)} result(s) for '{query}'", "results": results}
+
+
+@tool
+def kakao_self_check(room_name: Optional[str] = None, try_photo: bool = False) -> Dict:
+    """Try the main parts once and say which work. Run it after KakaoTalk has updated itself, or when
+    a tool starts failing: an update can move things on KakaoTalk's screen. Nothing is sent.
+    Tried: status, the chat list, search, and in one room reading messages and finding the message box
+    and the file button. That room is room_name, or else the first chat room that is open now.
+    failed names the parts that did not work, not_checked the parts that were not tried.
+
+    Args:
+        room_name: Exact title of the chat room to check reading in (it is opened if needed).
+        try_photo: Also save that room's newest photo into a temporary folder and delete it again.
+    """
+    health = kakao_health_check()
+    if not health.get("running"):
+        return {"error": health.get("message") or "KakaoTalk is not running", "code": "not_running"}
+    if health.get("locked"):
+        return {"error": health["message"], "code": "kakaotalk_locked"}
+    version = health.get("kakaotalk_version")
+    checks = [{"check": "kakaotalk", "ok": True, "detail": f"running, version {version or 'unknown'}"}]
+    not_checked = ["sending messages, files and mentions (this check sends nothing)"]
+
+    def answer(result):
+        if result.get("error"):
+            raise RuntimeError(result["error"])
+        return result
+
+    def attempt(name, action):
+        started = time.monotonic()
+        entry = {"check": name, "ok": True}
+        try:
+            entry["detail"] = action()
+        except Exception as error:
+            entry.update(ok=False, error=str(error), code=delivery.error_code(error))
+        entry["sec"] = round(time.monotonic() - started, 1)
+        checks.append(entry)
+        return entry["ok"]
+
+    titles, rooms = [], []
+
+    def chat_list():
+        rows = answer(kakao_list_chats(max_chats=5))["chats"]
+        if not rows:
+            raise RuntimeError("The chat list came back empty")
+        titles.extend(row["title"] for row in rows if row.get("title"))
+        return f"{len(rows)} room(s) read"
+
+    def open_rooms():
+        rooms.extend(answer(kakao_list_open_rooms())["rooms"])
+        return f"{len(rooms)} open"
+
+    attempt("chat list", chat_list)
+    attempt("open rooms", open_rooms)
+    room = room_name or (rooms[0] if rooms else None)
+    query = titles[0] if titles else room
+
+    def search():
+        if not answer(kakao_search(query))["results"]:
+            raise RuntimeError("Search found nothing for the name of a room that exists")
+        return "a room was found by its name"
+
+    if query:
+        attempt("search", search)
+    else:
+        not_checked.append("search (no room name to search for)")
+    qt = _qt()
+
+    def controls():
+        with operation():
+            found = qt.call("room_check", room=room, hwnd=qt.find_chat_window(room))
+        missing = [label for key, label in (("message_box", "message box"), ("file_button", "file button"))
+                   if not found.get(key)]
+        if missing:
+            raise RuntimeError("Not found in the room: " + ", ".join(missing))
+        return f"message box and file button found, {found.get('rows', 0)} row(s) shown"
+
+    def photo():
+        folder = tempfile.mkdtemp(prefix="kakaotalkui-check-")
+        try:
+            with operation():
+                data = qt.save_media(room, folder, ("photo", "bundle"), limit=1, budget_sec=30)
+            posts = [post for post in data.get("posts", []) if post.get("kind") in ("photo", "bundle")]
+            saved = sum(len(post.get("files") or []) for post in posts)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        if posts and not saved:
+            raise RuntimeError(posts[0].get("error") or f"The photo was not saved ({posts[0].get('status')})")
+        return saved
+
+    if room:
+        attempt("read messages", lambda: f"{len(answer(kakao_read_messages(room, max_messages=20))['messages'])} "
+                                         "message(s) read")
+        if qt:
+            attempt("room controls", controls)
+            if try_photo:
+                attempt("save a photo", photo)
+                if checks[-1]["ok"] and not checks[-1]["detail"]:
+                    checks.pop()
+                    not_checked.append("saving a photo (no photo among the room's newest messages)")
+                elif checks[-1]["ok"]:
+                    checks[-1]["detail"] = "one photo saved and deleted again"
+        if not try_photo:
+            not_checked.append("saving photos and files (pass try_photo=true to save one photo)")
+    else:
+        not_checked.append("reading messages and the room's controls (open a chat room, or pass room_name)")
+    failed = [entry["check"] for entry in checks if not entry["ok"]]
+    result = {"mcp_version": __version__, "kakaotalk_version": version, "checks": checks, "failed": failed,
+              "not_checked": not_checked}
+    if room:
+        result["room"] = room
+    if failed:
+        result["message"] = f"{len(failed)} of {len(checks)} checks failed: {', '.join(failed)}"
+        result["error"] = (result["message"] + ". KakaoTalk may have changed with an update; "
+                           "checks says what each part answered.")
+        result["code"] = "self_check_failed"
+    else:
+        result["message"] = f"All {len(checks)} checks passed"
+    return result
 
 
 # ---------------------------------------------------------------- rooms
@@ -412,6 +542,13 @@ def kakao_extract_links(room_name: str, max_messages: Optional[int] = None, uniq
 def _save(room_name, output_dir, kinds, default_dir, *, limit, date, skip, time_limit_sec, layout, keep_names,
           row_limit=0):
     """Run the worker's save walk and tidy what it saved. Returns (rows, paths, facts)."""
+    return _walk(room_name, output_dir, kinds, default_dir, limit=limit, date=date, skip=skip,
+                 time_limit_sec=time_limit_sec, layout=layout, keep_names=keep_names, row_limit=row_limit)[:3]
+
+
+def _walk(room_name, output_dir, kinds, default_dir, *, limit, date, skip, time_limit_sec, layout, keep_names,
+          row_limit=0, seen=None):
+    """The save walk itself. Returns (rows, paths, facts, what the worker answered)."""
     qt = _qt()
     if not qt:
         raise delivery.DeliveryError("unsupported_client", "Saving from a room needs the new (Qt) KakaoTalk for PC")
@@ -423,7 +560,8 @@ def _save(room_name, output_dir, kinds, default_dir, *, limit, date, skip, time_
         delivery.resolve(room_name)
         data = qt.save_media(room_name, str(folder), kinds, limit=limit, row_limit=row_limit, date=day, skip=skip,
                              budget_sec=budget)
-    rows, paths, duplicates = saving.collect(data.get("posts", []), folder, layout=layout, keep_names=keep_names)
+    rows, paths, duplicates = saving.collect(data.get("posts", []), folder, layout=layout, keep_names=keep_names,
+                                             seen=seen)
     facts = {"output_dir": str(folder), "elapsed_sec": round(data.get("elapsed_ms", 0) / 1000, 1)}
     if day:
         facts["date"] = day
@@ -439,19 +577,97 @@ def _save(room_name, output_dir, kinds, default_dir, *, limit, date, skip, time_
             facts["complete"] = False
     if duplicates:
         facts["duplicates_removed"] = duplicates
+    return rows, paths, facts, data
+
+
+_DONE = ("saved", "partial", "other_date")  # a message with one of these is not looked at again
+
+
+def _mark(post):
+    """What tells one message of a day from another without opening it."""
+    return [post.get("kind"), post.get("time"), int(post.get("count") or 0)]
+
+
+def _save_new(room_name, output_dir, kinds, default_dir, *, limit, date, time_limit_sec, layout, keep_names):
+    """Save what came since the last such call into the same folder, day by day up to today.
+    Returns (rows, paths, facts). The folder remembers, for every day, how many messages are done."""
+    folder = Path(output_dir) if output_dir else Path(default_dir) / saving.safe_name(room_name)
+    today, only = saving.today(), _day(date)
+    known = saving.load_progress(folder, room_name)
+    if only:
+        days = [only]
+    else:
+        last = max(known, default=None)
+        fresh = saving.span(last, today)[1:] if last and last < today else []
+        days = sorted({day for day, entry in known.items() if not entry.get("closed") and day <= today}
+                      | set(fresh) | {today})
+    rows, paths, summary, notes = [], [], [], []
+    facts = {"output_dir": str(folder), "new_only": True, "complete": True, "elapsed_sec": 0.0}
+    for index, day in enumerate(days):
+        if index and (time_limit_sec - facts["elapsed_sec"] < 20 or (limit and len(paths) >= limit)):
+            facts.update(complete=False, days_left=days[index:])
+            break
+        entry = known.get(day) or {}
+        seen = set(entry.get("seen") or [])
+        done, last = int(entry.get("done") or 0), entry.get("last")
+        new_rows, new_paths, counted, finished = [], [], 0, True
+        for start in ([done, 0] if done else [0]):
+            day_rows, day_paths, day_facts, data = _walk(
+                room_name, str(folder), kinds, default_dir, limit=max(0, limit - len(paths)) if limit else 0,
+                date=day, skip=start, time_limit_sec=max(20, time_limit_sec - facts["elapsed_sec"]),
+                layout=layout, keep_names=keep_names, seen=seen)
+            new_rows += day_rows
+            new_paths += day_paths
+            facts["elapsed_sec"] = round(facts["elapsed_sec"] + day_facts["elapsed_sec"], 1)
+            for key in ("stopped", "warning"):
+                if day_facts.get(key):
+                    facts[key] = day_facts[key]
+            if day_facts.get("duplicates_removed"):
+                facts["duplicates_removed"] = facts.get("duplicates_removed", 0) + day_facts["duplicates_removed"]
+            mine = [post for post in data.get("posts", []) if post.get("kind") in kinds]
+            counted = next((at for at, post in enumerate(mine) if post.get("status") not in _DONE), len(mine))
+            finished = bool(day_facts.get("complete")) and counted == len(mine)
+            passed = data.get("skipped")
+            moved = start and passed is not None and (passed != start or data.get("skipped_last") is None
+                                                      or _mark(data["skipped_last"]) != last)
+            if not moved:
+                done = start + counted
+                last = _mark(mine[counted - 1]) if counted else (last if start else None)
+                break
+            # The messages passed over are not the ones saved last time (one was deleted, perhaps):
+            # the day is walked again from its start, and what is already in the folder is dropped.
+            notes.append(day)
+        known[day] = {"done": done, "last": last, "closed": finished and day < today, "seen": sorted(seen)}
+        saving.store_progress(folder, room_name, known)
+        rows += new_rows
+        paths += new_paths
+        facts["complete"] = facts["complete"] and finished
+        summary.append({"date": day, "new_messages": sum(bool(row["files"]) for row in new_rows),
+                        "new_photos": len(new_paths), "complete": finished})
+    facts["days"] = summary
+    if only:
+        facts["date"] = only
+    if notes:
+        facts["note"] = (f"{', '.join(notes)}: the messages saved last time were not where they were, so the day was "
+                         "walked again from its start; photos already in the folder were not saved twice")
     return rows, paths, facts
 
 
 @tool
 def kakao_download_images(room_name: str, output_dir: Optional[str] = None, max_images: Optional[int] = None,
                           date: Optional[str] = None, layout: Layout = "flat", skip_posts: int = 0,
-                          time_limit_sec: int = 90) -> Dict:
+                          time_limit_sec: int = 90, new_only: bool = False) -> Dict:
     """Save photos from a chat room through KakaoTalk's own photo viewer (original files).
     Without date: the newest photos, newest first, until max_images (default 10) are saved.
     With date: every photo sent that day. A bundle of photos sent together is saved whole, about
     0.5 s per photo. Files are named <date>_<time>_<sender>_<n>; posts lists what each message held.
     A long day stops after time_limit_sec with complete=false: call again with
     skip_posts=next_skip_posts and the same output_dir to continue.
+    new_only=true saves only what came since the last new_only call with the same room and output_dir
+    (the folder keeps a small file that remembers where it stopped). The first call takes the day in
+    date (default today); later calls without date go on from there, day by day up to today. When
+    complete is false, call again the same way. Use it for a repeated job such as "every evening,
+    save the day's site photos into date folders" (layout='folders').
 
     Args:
         room_name: Exact chat room title.
@@ -460,15 +676,24 @@ def kakao_download_images(room_name: str, output_dir: Optional[str] = None, max_
         date: YYYY-MM-DD, 'today' or 'yesterday'.
         layout: 'flat' puts every file in output_dir. 'folders' makes <date>/<time>_<sender>/ folders and
             writes a photo list (CSV) and a thumbnail page (HTML) into each day folder (index_files).
+        new_only: Save only the photos that came since the last new_only call into this folder.
     """
     if max_images is not None and max_images < 1:
         return {"error": "max_images must be positive", "code": "invalid_argument"}
     if skip_posts < 0:
         return {"error": "skip_posts cannot be negative", "code": "invalid_argument"}
-    limit = max_images if max_images is not None else (0 if date else 10)
-    rows, paths, facts = _save(room_name, output_dir, ("photo", "bundle"), config.DEFAULT_IMAGE_OUTPUT_DIR,
-                               limit=limit, date=date, skip=skip_posts, time_limit_sec=time_limit_sec,
-                               layout=layout, keep_names=False)
+    if new_only and skip_posts:
+        return {"error": "skip_posts is not used with new_only; the folder remembers where it stopped",
+                "code": "invalid_argument"}
+    if new_only:
+        rows, paths, facts = _save_new(room_name, output_dir, ("photo", "bundle"), config.DEFAULT_IMAGE_OUTPUT_DIR,
+                                       limit=max_images or 0, date=date, time_limit_sec=time_limit_sec,
+                                       layout=layout, keep_names=False)
+    else:
+        limit = max_images if max_images is not None else (0 if date else 10)
+        rows, paths, facts = _save(room_name, output_dir, ("photo", "bundle"), config.DEFAULT_IMAGE_OUTPUT_DIR,
+                                   limit=limit, date=date, skip=skip_posts, time_limit_sec=time_limit_sec,
+                                   layout=layout, keep_names=False)
     videos = sum(row.get("status") == "video_skipped" for row in rows)
     posts = [row for row in rows if row.get("status") not in ("video_skipped", "other_date")]
     problems = [row for row in posts if row.get("status") != "saved"]
@@ -564,8 +789,10 @@ def kakao_send_image(room_name: str, image_paths: list[str]) -> Dict:
 
 @tool
 def kakao_send_mention(room_name: str, mention_name: str, message: str) -> Dict:
-    """Send a message that mentions (@) one member of a group chat. mention_name is the member's exact name.
-    The room comes to the front while the mention is picked."""
+    """Send a message that mentions (@) one member of a group chat. mention_name is the member's exact name
+    as the room's mention list shows it (your own name works too). The room stays behind the program in use;
+    only a message with an emoji or '@' in it is pasted, which brings the room to the front for a moment.
+    Codes: member_not_found, member_ambiguous (two members of that name); nothing is sent then."""
     return delivery.deliver('mention', [(room_name, message)], mention=mention_name)
 
 

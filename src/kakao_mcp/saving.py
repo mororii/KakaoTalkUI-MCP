@@ -3,6 +3,8 @@ day, time and sender, and drop a copy that was saved twice."""
 import csv
 import hashlib
 import html
+import json
+import os
 import re
 import shutil
 from datetime import date, datetime, timedelta
@@ -16,6 +18,7 @@ _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 GROUP_MINUTES = 5
 PHOTO_TYPES = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.heic', '.heif'}
 LIST_NAME, GALLERY_NAME = '사진목록.csv', '사진모음.html'
+PROGRESS_NAME = '.kakaotalkui-saved.json'
 
 
 def safe_name(text, fallback='unknown'):
@@ -24,13 +27,47 @@ def safe_name(text, fallback='unknown'):
     return cleaned[:40] or fallback
 
 
+def today():
+    return date.today().isoformat()
+
+
+def span(first, last):
+    """Every ISO day from first to last."""
+    start, end = date.fromisoformat(first), date.fromisoformat(last)
+    return [(start + timedelta(days=offset)).isoformat() for offset in range((end - start).days + 1)]
+
+
+def load_progress(folder, room, what='photos'):
+    """What earlier new_only calls saved from this room into this folder: {day: {'done', 'last', 'seen', 'closed'}}."""
+    try:
+        data = json.loads((Path(folder) / PROGRESS_NAME).read_text(encoding='utf-8'))
+        days = data['rooms'][room][what]
+        return days if isinstance(days, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def store_progress(folder, room, days, what='photos'):
+    path = Path(folder) / PROGRESS_NAME
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data.get('rooms'), dict):
+            raise ValueError
+    except (OSError, ValueError, AttributeError):
+        data = {'version': 1, 'rooms': {}}
+    data['rooms'].setdefault(room, {})[what] = days
+    draft = path.with_name(path.name + '.new')
+    draft.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(draft, path)
+
+
 def day(text):
     """'2026-12-02', 'today' or 'yesterday' as an ISO date; None for no date."""
     if text is None or not str(text).strip():
         return None
     word = str(text).strip().lower()
     if word in ('today', '오늘'):
-        return date.today().isoformat()
+        return today()
     if word in ('yesterday', '어제'):
         return (date.today() - timedelta(days=1)).isoformat()
     try:
@@ -61,17 +98,19 @@ def _digest(path):
     return sha.hexdigest()
 
 
-def collect(posts, output_dir, *, layout='flat', keep_names=False):
+def collect(posts, output_dir, *, layout='flat', keep_names=False, seen=None):
     """Move every saved file into output_dir and return (rows, paths, duplicates).
 
     posts come from the worker in the order they were saved. A row describes one post: date, time,
     sender, status and the files it now has. layout 'folders' puts the files under
     <date>/<HHMM>_<sender>/, one folder for posts the same sender made within a few minutes.
     keep_names keeps the file names KakaoTalk used (for files other than photos).
+    seen is the set of messages already saved (it grows); a call that goes on from an earlier one passes its own.
     """
     output = Path(output_dir)
     posts = sorted(posts, key=lambda post: (post.get('date') or '', _clock(post.get('time')) or ''))
-    seen, counters = set(), {}
+    seen = set() if seen is None else seen
+    counters = {}
     rows, paths, duplicates = [], [], 0
     group = None  # (date, sender, last clock, folder name)
     for post in posts:
@@ -83,7 +122,8 @@ def collect(posts, output_dir, *, layout='flat', keep_names=False):
         if sources:
             # A message the walk saved twice comes back with the very same files. One photo that
             # a sender posted in two messages is kept in both.
-            signature = (iso, clock, sender, tuple(sorted(_digest(path) for path in sources)))
+            signature = hashlib.sha256(repr((iso, clock, sender, sorted(_digest(path) for path in sources)))
+                                       .encode('utf-8')).hexdigest()[:24]
             if signature in seen:
                 for path in sources:
                     path.unlink()
@@ -103,8 +143,12 @@ def collect(posts, output_dir, *, layout='flat', keep_names=False):
             if keep_names:
                 target = _free(folder / source.name)
             else:
-                counters[stem] = counters.get(stem, 0) + 1
-                target = _free(folder / f'{stem}_{counters[stem]:02d}{source.suffix.lower()}')
+                # Go on after the numbers an earlier call gave to photos of the same minute and sender.
+                while True:
+                    counters[stem] = counters.get(stem, 0) + 1
+                    target = folder / f'{stem}_{counters[stem]:02d}{source.suffix.lower()}'
+                    if not target.exists():
+                        break
             shutil.move(str(source), str(target))
             names.append(str(target.relative_to(output)))
             paths.append(str(target))

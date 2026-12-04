@@ -4,14 +4,15 @@
                                         [--guide file] [--summary file]
 
 A new folder is made (an existing one is refused, nothing is overwritten). Into it go the installer and
-the zip with their hash files, build-manifest.json, the source (without build output, caches, logs and
-dev/private) both as a folder and as a zip, and source-manifest.json. Every copy is read back from the
-share and its SHA-256 compared with the original.
+the zip with their hash files, build-manifest.json, the source (the files git takes, without build output,
+caches, logs and dev/private) both as a folder and as a zip, and source-manifest.json. Every copy is read back
+from the share and its SHA-256 compared with the original.
 """
 import argparse
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -32,9 +33,22 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def git_takes():
+    """The files git would take here (tracked, or new and not ignored); None outside a git checkout."""
+    try:
+        listed = subprocess.run(['git', '-C', str(ROOT), '-c', 'core.quotepath=off', 'ls-files', '-z', '--cached',
+                                 '--others', '--exclude-standard'], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return {name for name in listed.decode('utf-8').split('\0') if name}
+
+
 def source_files():
+    # What git leaves out stays on this PC: a note kept out of git must not reach the shared folder either.
+    taken = git_takes()
     return sorted(path for path in ROOT.rglob('*') if path.is_file() and path.suffix not in SKIP_TYPES
-                  and not SKIP_FOLDERS.intersection(path.relative_to(ROOT).parts[:-1]))
+                  and not SKIP_FOLDERS.intersection(path.relative_to(ROOT).parts[:-1])
+                  and (taken is None or path.relative_to(ROOT).as_posix() in taken))
 
 
 def main():

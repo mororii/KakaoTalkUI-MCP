@@ -10,23 +10,30 @@ $clause = $switch.Clauses | Where-Object {$_.Item1.Value -eq 'mention'}
 $body = $clause.Item2.Extent.Text
 # Reject new dependencies before executing the clause in this harness.
 $allowed = 'Room','ReadyRoom','Front','InputBox','Value','ActivateMention','Children','Where-Object',
-           'Select-Object','Click','Key','Start-Sleep','PasteText','SendButton','AssertDraft','AssertRoomReady','Invoke'
+           'Select-Object','Click','Key','Start-Sleep','PasteText','SendButton','AssertDraft','AssertRoomReady',
+           'PressOrInvoke','PostedMention','TypeAfter','TypeInto','WaitFor','MentionList','MentionName','MentionMiss'
 foreach($command in $clause.Item2.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
  if($command.GetCommandName() -notin $allowed){throw "Unmocked command: $command"}
 }
 foreach($member in $clause.Item2.FindAll({param($n) $n -is [Management.Automation.Language.InvokeMemberExpressionAst]},$true)){
- if($member.Extent.Text -ne '[regex]::Escape($request.mention)'){throw "Unmocked method: $member"}
+ throw "Unmocked method: $member"
 }
 $action = [scriptblock]::Create("switch ('mention') { 'mention' $body }")
+foreach($fnName in 'MentionName','MentionMiss'){
+ $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
+ if(-not $fnAst){throw "Missing function: $fnName"}
+ . ([scriptblock]::Create($fnAst.Extent.Text))
+}
 function Room($name){if($name -cne 'fixture'){throw 'Wrong room'}; 'fixture'}
 function ReadyRoom($name){Room $name}
 function AssertRoomReady($w){if($w -ne 'fixture'){throw 'Wrong room'}}
-function Front($w){if($w -cne 'fixture'){throw 'Wrong foreground'}}
+function Front($w){if($w -cne 'fixture'){throw 'Wrong foreground'}; $script:fronts++}
 function InputBox($w){'input'}
 function Value($i){@{Current=@{Value=$script:draft}}}
-function ActivateMention($i){$script:popup=$true; $script:draft='@'}
+function MentionList($w){if($script:popup){@{Current=@{ClassName='MentionSuggestionListView'}}}}
+# The real keyboard and the clipboard are only for a room that was brought to the front.
+function ActivateMention($i){if(-not $script:fronts){throw 'Real keys without the room in front'}; $script:popup=$true; $script:draft='@'}
 function Children($w){
- if($w -eq 'fixture' -and $script:popup){@{Current=@{ClassName='MentionSuggestionListView'}}}
  if($w.Current.ClassName -eq 'MentionSuggestionListView'){
   foreach($name in $script:candidates){@{Current=@{Name=$name}}}
  }
@@ -38,32 +45,196 @@ function Key($code){
  $script:popup=$false
 }
 function Start-Sleep{}
-function PasteText($i,$text){$script:draft+=$text; if($script:changed){$script:draft+='x'}}
+function WaitFor($lookup,$milliseconds){& $lookup}
+function PasteText($i,$text){
+ if(-not $script:fronts){throw 'Clipboard without the room in front'}
+ $script:pastes++; $script:draft+=$text; if($script:changed){$script:draft+='x'}
+}
+# The way with window messages: $true = it put the token in, $false = KakaoTalk did not take it.
+function PostedMention($w,$i,$name){
+ if($script:posted -is [string]){$script:draft='@';throw 'Expected one exact mention candidate; found 0'}
+ if($script:posted){$script:draft='@'+$name+' ';return $true}
+ $false
+}
+function TypeAfter($i,$text){
+ if(-not $script:typeable){return $false}
+ $script:draft+=$text; if($script:changed){$script:draft+='x'}
+ $true
+}
+function TypeInto($i,$text){if($text -cne ''){throw 'Unexpected typing'}; $script:erased++; $script:draft=''; $true}
 function SendButton($w){'fixture button'}
 function AssertDraft($i,$expected){if($script:draft -cne $expected){throw 'Chat draft changed'}}
-function Invoke($button){
+function PressOrInvoke($button){
  if($button -cne 'fixture button'){throw 'Wrong button'}
- $script:invokes++
+ $script:presses++
  $script:draft=''
 }
-function Test-Mention($names,$token,$draft,$preview,$changed,$expectedInvokes,$expectedError){
- $script:candidates=$names; $script:token=$token; $script:draft=$draft
- $script:popup=$false; $script:invokes=0; $script:changed=$changed; $script:clicked=''
- $request=@{room='fixture';mention='Lee';text='sample';preview=$preview}
+function Test-Mention($case){
+ $script:candidates=@($case.names); $script:token=[string]$case.token; $script:draft=[string]$case.draft
+ $script:posted=$case.posted; $script:typeable=[bool]$case.typeable; $script:changed=[bool]$case.changed
+ $script:popup=$false; $script:presses=0; $script:clicked=''; $script:fronts=0; $script:pastes=0; $script:erased=0
+ $script:failure=$null
+ $request=@{room='fixture';mention='Lee';text='sample';preview=[bool]$case.preview}
  $failure=''; $result=$null
  try {$result=& $action} catch {$failure=$_.Exception.Message}
- if($script:invokes -ne $expectedInvokes -or $failure -notlike $expectedError){throw "Unexpected outcome: $failure / invokes=$script:invokes"}
- if(-not $failure -and $preview -and -not $result.ready){throw 'Preview missing'}
- if(-not $failure -and -not $preview -and -not $result.sent){throw 'Send acknowledgement missing'}
+ $want=@{error='';presses=1;front=$false;pastes=0;erased=0}
+ if($case.want){foreach($key in @($case.want.Keys)){$want[$key]=$case.want[$key]}}
+ $got="error '$failure' presses $script:presses front $([bool]$script:fronts) pastes $script:pastes erased $script:erased"
+ if($failure -notlike $want.error -or $script:presses -ne $want.presses -or [bool]$script:fronts -ne $want.front -or
+    $script:pastes -ne $want.pastes -or $script:erased -ne $want.erased){throw "$($case.name): $got"}
+ if(-not $failure -and $case.preview -and -not $result.ready){throw "$($case.name): preview missing"}
+ if(-not $failure -and -not $case.preview -and -not $result.sent){throw "$($case.name): send acknowledgement missing"}
+ if($want.ContainsKey('draft') -and $script:draft -cne $want.draft){throw "$($case.name): the message box holds '$script:draft'"}
+ # A member that is not found is not a room that is not found: the failure carries its own code.
+ if($want.ContainsKey('code') -and [string]$script:failure.code -cne $want.code){throw "$($case.name): failure code '$($script:failure.code)'"}
 }
-Test-Mention @('Lee') '@Lee ' '' $true $false 0 ''
-Test-Mention @('Lee') '@Lee ' '' $false $false 1 ''
-Test-Mention @('Lee','Lee') '' '' $false $false 0 '*exact mention candidate*'
-Test-Mention @('LeeAnn') '' '' $false $false 0 '*exact mention candidate*'
-Test-Mention @('Lee') '@Other ' '' $false $false 0 '*token*'
-Test-Mention @('Lee') '@Lee ' 'existing draft' $false $false 0 '*existing draft*'
-Test-Mention @('Lee') '@Lee ' '' $false $true 0 '*draft changed*'
-'7 isolated mention scenarios passed'
+$mentionCases=@(
+ # With window messages: the room is not brought to the front and the clipboard is not used.
+ @{name='posted';posted=$true;typeable=$true},
+ @{name='posted, preview';posted=$true;typeable=$true;preview=$true;want=@{presses=0;draft='@Lee sample'}},
+ @{name='posted, text that cannot be typed';posted=$true;typeable=$false;want=@{front=$true;pastes=1}},
+ @{name='posted, no such member';posted='throws';typeable=$true;want=@{error='*exact mention candidate*';presses=0;erased=1;draft=''}},
+ @{name='posted, text arrived changed';posted=$true;typeable=$true;changed=$true;want=@{error='*draft changed*';presses=0;erased=1;draft=''}},
+ # KakaoTalk did not take the messages: the room comes to the front and the real keys are used, as before.
+ @{name='real keys';names='Lee';token='@Lee ';typeable=$true;want=@{front=$true}},
+ @{name='real keys, pasted text';names='Lee';token='@Lee ';want=@{front=$true;pastes=1}},
+ @{name='real keys, preview';names='Lee';token='@Lee ';preview=$true;want=@{front=$true;pastes=1;presses=0}},
+ @{name='real keys, row marked as owner';names='방장, Lee';token='@Lee ';want=@{front=$true;pastes=1}},
+ @{name='real keys, two members of that name';names='Lee','Lee';want=@{error='*exact mention candidate*';front=$true;presses=0;erased=1;code='member_ambiguous'}},
+ @{name='real keys, only a longer name';names='LeeAnn';want=@{error='*exact mention candidate*';front=$true;presses=0;erased=1;code='member_not_found'}},
+ @{name='real keys, another token came';names='Lee';token='@Other ';want=@{error='*token*';front=$true;presses=0;erased=1;draft=''}},
+ @{name='real keys, pasted text arrived changed';names='Lee';token='@Lee ';changed=$true;want=@{error='*draft changed*';front=$true;pastes=1;presses=0;erased=1}},
+ # A draft the user left is never touched.
+ @{name='existing draft';posted=$true;typeable=$true;draft='existing draft';want=@{error='*existing draft*';presses=0;draft='existing draft'}}
+)
+foreach($case in $mentionCases){Test-Mention $case}
+"$($mentionCases.Count) isolated mention scenarios passed"
+
+# The mention put in with window messages, against a simulated room: '@' opens the member list, the name
+# typed after it narrows the list, Down moves to the member and Tab takes it.
+& {
+ $allowedIn=@{
+  PostedMention='OwnWindow','Press','Start-Sleep','Value','PostText','WaitFor','MentionList','TypeInto','MentionFilter',
+                'MentionRows','Where-Object','MentionName','PostKey','ForEach-Object','MentionMiss'
+  MentionRows='Children','Where-Object','Sort-Object'
+  TypeAfter='CanType','OwnWindow','Value','PostText','Start-Sleep'
+  MentionFilter=@();MentionName=@();MentionMiss=@();CanType=@()
+ }
+ foreach($fnName in 'MentionName','MentionFilter','MentionMiss','MentionRows','CanType','PostedMention','TypeAfter'){
+  $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
+  if(-not $fnAst){throw "Missing function: $fnName"}
+  foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+   if($command.GetCommandName() -notin $allowedIn[$fnName]){throw "Unexpected command in ${fnName}: $command"}
+  }
+  . ([scriptblock]::Create($fnAst.Extent.Text))
+ }
+ $live=New-Object psobject
+ $live | Add-Member ScriptProperty Value {$script:box}
+ function Value($e){@{Current=$live}}
+ function OwnWindow($e){[IntPtr]7}
+ function Press($e){$true}
+ function Start-Sleep{}
+ function WaitFor($lookup,$milliseconds){$found=@(& $lookup); if($found.Count){$found}}
+ function Shown {$typed=$script:box.Substring(1); @($script:members | Where-Object {$_.name.StartsWith($typed)})}
+ function MentionList($w){if($script:open){'list'}}
+ function Children($e){
+  # Bottom row first: the order of the rows on the screen is what counts.
+  if($e -eq 'list'){$rows=@(Shown); for($n=$rows.Count-1;$n -ge 0;$n--){@{Current=@{Name=$rows[$n].label;BoundingRectangle=@{Top=40*$n}}}}}
+ }
+ function PostText($hwnd,[string]$text){
+  $script:posts+=,$text
+  foreach($c in $text.ToCharArray()){
+   if($script:drop -and $c -eq $script:drop){continue}
+   if($c -eq '@' -and -not $script:box){
+    if($script:opensAfter -gt 0){$script:opensAfter--}else{$script:open=$true;$script:cursor=0}
+   }
+   $script:box+=$(if($c -eq [char]0x2029){"`n"}else{[string]$c})
+  }
+  $true
+ }
+ function PostKey($hwnd,[int]$key,[int]$count){
+  $script:keys+=,"$key x$count"
+  if($key -eq 0x28){$script:cursor+=$count}
+  elseif($key -eq 9 -and $script:open -and -not $script:deafTab){
+   $rows=@(Shown)
+   if($script:cursor -lt $rows.Count){$script:box='@'+$rows[$script:cursor].name+' '}
+   $script:open=$false
+  }
+  $true
+ }
+ function TypeInto($field,[string]$text){if($text -cne ''){throw 'Unexpected typing'}; $script:erases++; $script:box=''; $script:open=$false; $true}
+ function Member([string]$name,[string]$mark){@{name=$name;label=$(if($mark){"$mark, $name"}else{$name})}}
+ function Try-Posted($case){
+  $script:members=@($case.members); $script:box=''; $script:open=$false; $script:cursor=0
+  $script:opensAfter=[int]$case.opensAfter; $script:deafTab=[bool]$case.deafTab; $script:drop=$case.drop
+  $script:posts=@(); $script:keys=@(); $script:erases=0; $script:failure=$null
+  $failure=''; $done=$null
+  try {$done=PostedMention 'room' 'field' $case.mention} catch {$failure=$_.Exception.Message}
+  $got="returned '$done' error '$failure' box '$script:box' posts '$($script:posts -join '|')' keys '$($script:keys -join '|')' erases $script:erases"
+  foreach($key in @($case.want.Keys)){
+   $ok=switch($key){
+    'error' {$failure -like $case.want.error}
+    'done'  {$failure -eq '' -and $done -eq $case.want.done}
+    'box'   {$script:box -ceq $case.want.box}
+    'posts' {($script:posts -join '|') -ceq $case.want.posts}
+    'taps'  {($script:keys -join '|') -ceq $case.want.taps}   # not "keys": that would hide the table's own Keys
+    'erases' {$script:erases -eq $case.want.erases}
+    'code'  {[string]$script:failure.code -ceq $case.want.code}
+   }
+   if(-not $ok){throw "$($case.name): wanted $key '$($case.want[$key])'; $got"}
+  }
+  if(-not $case.want.ContainsKey('error') -and $failure){throw "$($case.name): $got"}
+  if($script:open){throw "$($case.name): the member list was left open"}
+ }
+ $me=Member 'Kim' '나'
+ $postedCases=@(
+  @{name='one member of that name';mention='Park';members=$me,(Member 'Lee'),(Member 'Park')
+    want=@{done=$true;box='@Park ';posts='@|Park';taps='9 x1';erases=0}},
+  @{name='the name is also the start of another';mention='Lee';members=$me,(Member 'LeeAnn'),(Member 'Lee')
+    want=@{done=$true;box='@Lee ';taps='40 x1|9 x1'}},
+  @{name='myself, marked by KakaoTalk';mention='Kim';members=$me,(Member 'Lee')
+    want=@{done=$true;box='@Kim ';taps='9 x1'}},
+  @{name='the room owner, marked by KakaoTalk';mention='Lee';members=$me,(Member 'Lee' '방장')
+    want=@{done=$true;box='@Lee '}},
+  @{name='a name with a blank is typed up to the blank';mention='Kim Lee';members=$me,(Member 'Kimberly'),(Member 'Kim Lee')
+    want=@{done=$true;box='@Kim Lee ';posts='@|Kim';taps='40 x2|9 x1'}},
+  @{name='a name that cannot be typed is found in the whole list';mention=([char]::ConvertFromUtf32(0x1F600)+'Lee')
+    members=$me,(Member 'Lee'),(Member ([char]::ConvertFromUtf32(0x1F600)+'Lee'))
+    want=@{done=$true;posts='@';taps='40 x2|9 x1'}},
+  @{name='two members of that name';mention='Lee';members=$me,(Member 'Lee'),(Member 'Lee')
+    want=@{error='*exact mention candidate; found 2*';box='';erases=1;code='member_ambiguous'}},
+  @{name='no such member';mention='Choi';members=$me,(Member 'Lee')
+    want=@{error='*exact mention candidate; found 0*';box='';erases=1;code='member_not_found'}},
+  @{name='the list opens at the second try';mention='Lee';members=$me,(Member 'Lee');opensAfter=1
+    want=@{done=$true;box='@Lee ';posts='@|@|Lee';erases=1}},
+  # '@' is in the box and still no list: the real keyboard would not open one either, so the room is
+  # not brought to the front for another try.
+  @{name='the list never opens';mention='Lee';members=$me,(Member 'Lee');opensAfter=9
+    want=@{error='*list did not open*';box='';posts='@|@';erases=2}},
+  # The typed '@' does not reach the box: only then is it left to the real keyboard.
+  @{name='the box does not take typed characters';mention='Lee';members=$me,(Member 'Lee');drop='@'
+    want=@{done=$false;box='';posts='@'}},
+  @{name='Tab does not take the member';mention='Lee';members=$me,(Member 'Lee');deafTab=$true
+    want=@{error='*token*';box='';erases=1}}
+ )
+ foreach($case in $postedCases){Try-Posted $case}
+ foreach($pair in @(@('Park','Park'),@('Kim Lee','Kim'),@(([char]::ConvertFromUtf32(0x1F600)+'Lee'),''),@('a@b','a'),@('',''))){
+  if((MentionFilter $pair[0]) -cne $pair[1]){throw "MentionFilter '$($pair[0])' gave '$(MentionFilter $pair[0])'"}
+ }
+ if((MentionName '나, Kim') -cne 'Kim' -or (MentionName '부방장, Kim') -cne 'Kim' -or (MentionName 'Kim, Lee') -cne 'Kim, Lee'){throw 'MentionName should take off only the marks KakaoTalk adds'}
+ # The message after the token is typed, never set: setting the value would turn the mention into plain text.
+ $script:box='@Lee ';$script:posts=@();$script:drop=$null;$script:open=$false
+ if(-not (TypeAfter 'field' "hi`nthere") -or $script:box -cne "@Lee hi`nthere"){throw 'Text and a line break should be typed after the token'}
+ if(($script:posts -join '|') -cne ('hi'+[char]0x2029+'there')){throw 'A line break is typed as a paragraph separator'}
+ $script:box='@Lee ';$script:posts=@()
+ foreach($text in 'mail@example.com',('ok '+[char]::ConvertFromUtf32(0x1F600))){
+  if((TypeAfter 'field' $text) -or $script:posts.Count -or $script:box -cne '@Lee '){throw 'Text that cannot be typed must be left to the caller, with nothing typed'}
+ }
+ $script:box='@Lee ';$script:drop=[char]'e';$failure=''
+ try {[void](TypeAfter 'field' 'hello')} catch {$failure=$_.Exception.Message}
+ if($failure -notlike '*Input verification failed*'){throw "Typed text that did not arrive whole must be an error, got '$failure'"}
+ "$($postedCases.Count) posted mention scenarios passed"
+}
 # Pure helpers of the room, photo and member walks: no window is touched.
 foreach($fnName in @('LabelParts','DateIso','DateHeader','MediaLabel','LogShift','LogDays','JoinedRun','RowPoint','ChatRowParts','PickRoomRow')){
  $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
@@ -195,7 +366,7 @@ if(ListWhole @((Row 'old' -150),(Row 'a' 100)) $view){throw 'A row left over out
 '6 isolated list walk scenarios passed'
 
 # Isolated Messages tests (Korean 12h, English AM/PM, 24h, English/Korean dates, null filename).
-foreach($fnName in @('BubbleParts','LabelParts','DateIso','DateHeader','MediaLabel','Messages','MessageKey','MergeScrollPages','FindNewOutgoingBubble','ChatTab','FindOcrRoomMatch','FindLegacyPopupSendCenter')){
+foreach($fnName in @('BubbleParts','LabelParts','DateIso','DateHeader','MediaLabel','RowSender','Messages','MessageKey','MergeScrollPages','FindNewOutgoingBubble','ChatTab','FindOcrRoomMatch','FindLegacyPopupSendCenter')){
  $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
  if(-not $fnAst){throw "Missing function: $fnName"}
  . ([scriptblock]::Create($fnAst.Extent.Text))
@@ -265,6 +436,42 @@ if($parsed[11].sender -cne 'Bob' -or $parsed[11].text -cne 'hello' -or $parsed[1
 if($parsed[12].outgoing -ne $true -or $parsed[12].file_name -cne 'a, b.zip' -or $parsed[12].file_size -cne '1.20MB'){throw 'Own file message mismatch'}
 if($parsed[13].sender -cne 'Carol' -or $parsed[13].outgoing -ne $false -or $parsed[13].text -cne '파일: a, b.zip'){throw 'Received file message mismatch'}
 '14 isolated Messages format scenarios passed'
+
+# A message of several lines: the row writes its line breaks as line feeds, the bubble as paragraph
+# separators (U+2029). They are the same message, so its sender and direction must still be found,
+# and the text comes back with line feeds.
+$para=[string][char]0x2029
+$multi=@(Messages @(
+ (New-MockBubble "김철수, 첫 줄`n둘째 줄`n`n넷째 줄, 오전 9:05" 10 @((New-MockTextPart "첫 줄${para}둘째 줄${para}${para}넷째 줄"))),
+ (New-MockBubble "내 첫 줄`n내 둘째 줄, 오전 9:06" 20 @((New-MockTextPart "내 첫 줄${para}내 둘째 줄")))
+))
+if($multi.Count -ne 2){throw "Expected 2 messages of several lines, got $($multi.Count)"}
+if($multi[0].sender -cne '김철수' -or $multi[0].outgoing -ne $false -or $multi[0].text -cne "첫 줄`n둘째 줄`n`n넷째 줄"){throw 'An incoming message of several lines lost its sender or its line breaks'}
+if($multi[1].outgoing -ne $true -or $multi[1].text -cne "내 첫 줄`n내 둘째 줄"){throw 'My own message of several lines must be recognized as mine'}
+if(-not (FindNewOutgoingBubble @($multi[0]) $multi "내 첫 줄`n내 둘째 줄")){throw 'A sent message of several lines must be found as the new bubble'}
+'Messages of several lines: scenarios passed'
+
+# Words the row adds that the bubble does not hold: "멘션 됨" after a mentioned name, and "이모티콘" before
+# the text when an emoticon comes with it. The sender and the direction must still be found.
+$worded=@(Messages @(
+ (New-MockBubble '@Kim 멘션 됨 see this, 읽지 않음 3, 오후 1:01' 10 @((New-MockTextPart '@Kim see this'))),
+ (New-MockBubble 'Lee, @Kim 멘션 됨 and @Park Lee 멘션 됨 done, 오후 1:02' 20 @((New-MockTextPart '@Kim and @Park Lee done'))),
+ (New-MockBubble '이모티콘 good job, 오후 1:03' 30 @((New-MockTextPart 'good job'))),
+ (New-MockBubble 'Lee, 이모티콘 good job, 오후 1:04' 40 @((New-MockTextPart 'good job'))),
+ (New-MockBubble 'Lee, mail me at a@b.c, 오후 1:05' 50 @((New-MockTextPart 'mail me at a@b.c'))),
+ (New-MockBubble 'Lee, @Kim 멘션 됨 은 이렇게 보임, 오후 1:06' 60 @((New-MockTextPart '@Kim 멘션 됨 은 이렇게 보임'))),
+ (New-MockBubble 'something else entirely, 오후 1:07' 70 @((New-MockTextPart '@Kim see this')))
+))
+if($worded.Count -ne 7){throw "Expected 7 worded messages, got $($worded.Count)"}
+if($worded[0].outgoing -ne $true -or $worded[0].text -cne '@Kim see this' -or $worded[0].unread_count -ne 3){throw 'My own message with a mention must be recognized as mine'}
+if($worded[1].outgoing -ne $false -or $worded[1].sender -cne 'Lee' -or $worded[1].text -cne '@Kim and @Park Lee done'){throw 'A message with two mentions lost its sender'}
+if($worded[2].outgoing -ne $true -or $worded[2].text -cne 'good job'){throw 'My own emoticon with text must be recognized as mine'}
+if($worded[3].outgoing -ne $false -or $worded[3].sender -cne 'Lee'){throw 'An emoticon with text lost its sender'}
+if($worded[4].outgoing -ne $false -or $worded[4].sender -cne 'Lee'){throw 'A plain text with an at sign lost its sender'}
+if($worded[5].outgoing -ne $false -or $worded[5].sender -cne 'Lee'){throw 'A text that itself says the added words lost its sender'}
+if($null -ne $worded[6].outgoing -or $null -ne $worded[6].sender){throw 'A label that does not fit the bubble must stay unknown'}
+if(-not (FindNewOutgoingBubble @($worded[1]) @($worded[1],$worded[0]) '@Kim see this')){throw 'A sent mention must be found as the new bubble'}
+'Mention and emoticon rows: scenarios passed'
 
 # Isolated MergeScrollPages tests (dedup overlap + date carry-over).
 $pOld=@(
@@ -495,6 +702,64 @@ if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'A guard that was not set mus
 [KakaoMsg]::Guard([IntPtr]::Zero,$PID)
 if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'There is nothing to guard without a window the user is in'}
 'InitializeMsg C# and guard scenarios passed'
+
+# Lock mode: the main window shows only boxes for the lock code. Tools must say so instead of
+# "main tab not found", and a send that already went out keeps its own outcome.
+foreach($fnName in @('LockScreen','LockFailure')){
+ $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
+ if(-not $fnAst){throw "Missing function: $fnName"}
+ foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+  if($command.GetCommandName() -notin 'TypingBoxes','Where-Object','LockScreen','Main'){throw "Unexpected command in ${fnName}: $command"}
+ }
+ . ([scriptblock]::Create($fnAst.Extent.Text))
+}
+function TypingBoxes($w){$script:boxes}
+function Main {if($script:noMain){throw 'KakaoTalk main window not found'}; 'main'}
+$script:noMain=$false
+$script:boxes=@($true,$true,$true,$true)
+if(-not (LockScreen 'main')){throw 'Four lock-code boxes and nothing else to type in is the lock screen'}
+$script:boxes=@()
+if(LockScreen 'main'){throw 'The ordinary main window (no box to type in) is not locked'}
+$script:boxes=@($false)
+if(LockScreen 'main'){throw 'An open search box is not the lock screen'}
+$script:boxes=@($false,$true)
+if(LockScreen 'main'){throw 'An account box with a password box is the sign-in screen, not lock mode'}
+$script:boxes=@($true,$true,$true,$true)
+$script:dispatched=$false
+$locked=LockFailure
+if($locked.code -cne 'kakaotalk_locked' -or $locked.error -notmatch 'lock mode'){throw 'A failure while locked should be reported as lock mode'}
+$script:dispatched=$true
+if(LockFailure){throw 'A message that already went out keeps its own outcome even when the screen is locked now'}
+$script:dispatched=$false
+$script:boxes=@()
+if(LockFailure){throw 'An unlocked KakaoTalk keeps the original failure'}
+$script:boxes=@($true,$true,$true,$true)
+$script:noMain=$true
+if(LockFailure){throw 'Without a main window there is no lock screen to report'}
+$script:noMain=$false
+'Lock mode scenarios passed'
+
+# The room's file button: found by its name in either language, and only while it can be pressed.
+# The self check uses the same finder as sending a file, so it tells when an update renamed the button.
+$fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'FileButtons'},$true)
+if(-not $fnAst){throw 'Missing function: FileButtons'}
+foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+ if($command.GetCommandName() -notin 'Children','Where-Object'){throw "Unexpected command in FileButtons: $command"}
+}
+. ([scriptblock]::Create($fnAst.Extent.Text))
+function Children($w){$script:kids}
+function New-MockRoomButton([string]$name,[bool]$enabled=$true,[bool]$offscreen=$false){
+ @{Current=@{Name=$name;ControlType=[System.Windows.Automation.ControlType]::Button;IsEnabled=$enabled;IsOffscreen=$offscreen}}
+}
+$script:kids=@((New-MockRoomButton '이모티콘'),(New-MockRoomButton '파일 전송'),(New-MockRoomButton '전송' $false))
+if(@(FileButtons 'room').Count -ne 1){throw 'The file button should be found by its Korean name'}
+$script:kids=@((New-MockRoomButton 'Send File'))
+if(@(FileButtons 'room').Count -ne 1){throw 'The file button should be found by its English name'}
+$script:kids=@((New-MockRoomButton '파일 전송' $true $true),(New-MockRoomButton '파일 전송' $false))
+if(@(FileButtons 'room').Count -ne 0){throw 'A file button that is off the screen or disabled cannot be pressed'}
+$sendFile=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'SendFileQt'},$true)
+if(-not @($sendFile.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'FileButtons'},$true)).Count){throw 'Sending a file must use the same file button finder'}
+'File button scenarios passed'
 
 # Verify FindLegacyPopupSendCenter ignores header '파일 전송' and locates bottom '1개 전송' button.
 $popupLines=@(
