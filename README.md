@@ -6,6 +6,8 @@
 
 버전 1.1.1 · 확인한 카카오톡 PC판: 26.10.0.492 (신형 Qt판, 한국어 화면)
 
+카카오와 관계없는 비공식 프로그램입니다. 설치 파일은 [Releases](https://github.com/mororii/KakaoTalkUI-MCP/releases)에서 받습니다.
+
 ## 필요한 것
 
 - Windows 10 또는 11 (64비트)

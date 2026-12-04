@@ -23,9 +23,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Kwon-Sungeon/kakaotalk-mcp"
-Repository = "https://github.com/Kwon-Sungeon/kakaotalk-mcp"
-Issues = "https://github.com/Kwon-Sungeon/kakaotalk-mcp/issues"
+Homepage = "https://github.com/mororii/KakaoTalkUI-MCP"
+Repository = "https://github.com/mororii/KakaoTalkUI-MCP"
+Issues = "https://github.com/mororii/KakaoTalkUI-MCP/issues"
 
 [project.scripts]
 kakaotalk-mcp = "kakao_mcp.server:main"
