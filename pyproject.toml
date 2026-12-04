@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kakaotalk-mcp"
+version = "1.1.1"
+description = "MCP server that drives the KakaoTalk PC app through Windows UI Automation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "kronenz"}]
+keywords = ["mcp", "kakaotalk", "automation", "win32", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Chat",
+]
+dependencies = [
+    "mcp>=1.30.0,<2",
+    "pywin32>=306",
+]
+
+[project.urls]
+Homepage = "https://github.com/Kwon-Sungeon/kakaotalk-mcp"
+Repository = "https://github.com/Kwon-Sungeon/kakaotalk-mcp"
+Issues = "https://github.com/Kwon-Sungeon/kakaotalk-mcp/issues"
+
+[project.scripts]
+kakaotalk-mcp = "kakao_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kakao_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

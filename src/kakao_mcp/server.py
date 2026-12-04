@@ -1,0 +1,636 @@
+#!/usr/bin/env python
+"""KakaoTalk PC MCP server. It drives the logged-in KakaoTalk app on this PC through Windows UI Automation."""
+import asyncio
+import inspect
+import json
+import os
+import re
+import sys
+import time
+from functools import wraps
+from pathlib import Path
+from typing import Dict, Literal, Optional
+
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+
+from . import __version__, backend as controller, config, delivery, parser, saving
+from .ui_lock import operation
+
+ReadMode = Literal["background", "complete"]
+Layout = Literal["flat", "folders"]
+
+app = FastMCP(
+    "kakaotalkui",
+    instructions=(
+        "Tools act on the KakaoTalk PC app that is running and logged in on this computer. "
+        "Use the exact room title (kakao_search finds it). Send and read tools open the room by themselves, "
+        "so there is no need to call kakao_open_room first. Each send call sends once and is never retried: "
+        "status 'sent' is done, 'not_sent' means nothing was sent and it is safe to call again, "
+        "'unconfirmed' means read the room before sending again. "
+        "Use kakao_send_image for photos and kakao_send_file for any other file, with absolute paths."
+    ),
+)
+
+READ_ONLY = {
+    'kakao_health_check', 'kakao_list_open_rooms', 'kakao_list_chats', 'kakao_list_friends', 'kakao_search',
+    'kakao_get_monitor_events',
+}
+
+
+_ui_queue = asyncio.Lock()
+
+
+def tool(function):
+    @wraps(function)
+    async def invoke(*args, **kwargs):
+        try:
+            if inspect.iscoroutinefunction(function):
+                result = await function(*args, **kwargs)
+            else:
+                # UI work runs off the server loop, one call at a time in arrival order,
+                # so parallel tool calls wait their turn instead of failing as "busy".
+                async with _ui_queue:
+                    result = await asyncio.to_thread(function, *args, **kwargs)
+        except Exception as error:
+            result = {"error": str(error), "code": delivery.error_code(error)}
+            if getattr(error, "candidates", None):
+                result["candidates"] = error.candidates
+        failed = "error" in result or result.get("success") is False
+        if failed:
+            result.setdefault("code", delivery.error_code(result.get("error", "")))
+        return CallToolResult(isError=failed, structuredContent=result,
+                              content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))])
+    annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=False) if function.__name__ in READ_ONLY else None
+    app.tool(structured_output=False, annotations=annotations)(invoke)
+    return function
+
+
+def _qt():
+    from . import qt_controller
+    return qt_controller if qt_controller.available() else None
+
+
+# ---------------------------------------------------------------- status and lists
+
+@tool
+def kakao_health_check() -> Dict:
+    """Check that KakaoTalk is running on this PC and report its version and the open chat rooms count."""
+    from . import qt_controller, controller as legacy
+    report = {"mcp_version": __version__}
+    impl = qt_controller if qt_controller.available() else legacy
+    status = impl.is_kakaotalk_running()
+    running = bool(status.get("running"))
+    report.update(running=running, backend=("qt_uia" if impl is qt_controller else "win32") if running else None,
+                  message="KakaoTalk is running" if running else
+                  "KakaoTalk is not running. Start KakaoTalk for PC and log in.")
+    if not running:
+        return report
+    try:
+        import win32api
+        import win32process
+        handle = win32api.OpenProcess(0x1000, False, status["pid"])
+        try:
+            version = win32api.GetFileVersionInfo(win32process.GetModuleFileNameEx(handle, 0), "\\")
+            ms, ls = version["FileVersionMS"], version["FileVersionLS"]
+            report["kakaotalk_version"] = f"{ms >> 16}.{ms & 65535}.{ls >> 16}.{ls & 65535}"
+        finally:
+            handle.Close()
+    except Exception as error:  # the version is only extra information
+        report["version_error"] = str(error)
+    report["open_room_count"] = len(impl.list_chat_windows())
+    return report
+
+
+@tool
+def kakao_list_open_rooms() -> Dict:
+    """List the chat room windows that are open right now."""
+    if not controller.is_kakaotalk_running()["running"]:
+        return {"error": "KakaoTalk is not running", "code": "not_running"}
+    rooms = [room["title"] for room in controller.list_chat_windows()]
+    return {"message": f"{len(rooms)} open chat room(s)", "rooms": rooms}
+
+
+_CHAT_KINDS = ("나와의 채팅", "오픈채팅", "팀채팅", "그룹채팅")
+_LIST_TIME = re.compile(r"^(?:(?:오전|오후) \d{1,2}:\d{2}|\d{1,2}:\d{2}(?: ?[AaPp][Mm])?|어제|Yesterday"
+                        r"|\d{2,4}\. ?\d{1,2}\. ?\d{1,2}\.?|\d{1,2}월 \d{1,2}일)$")
+_MEMBERS = re.compile(r"^(\d+)명$")
+
+
+def _chat_row(label: str) -> Dict:
+    """Split KakaoTalk's row text: [kind, ]title, [N명, ]last message, time."""
+    parts = label.split(", ")
+    kind = parts.pop(0) if len(parts) > 1 and parts[0] in _CHAT_KINDS else None
+    time_text = parts.pop() if len(parts) > 1 and _LIST_TIME.match(parts[-1]) else None
+    members = next((i for i, part in enumerate(parts) if i and _MEMBERS.match(part)), None)
+    if members is not None:  # group titles may contain commas; the member count ends the title
+        title, count, rest = ", ".join(parts[:members]), int(parts[members][:-1]), parts[members + 1:]
+    else:
+        title, count, rest = parts[0], None, parts[1:]
+    row = {"title": title, "last_message": ", ".join(rest) or None, "time": time_text}
+    if kind:
+        row["kind"] = kind
+    if count:
+        row["member_count"] = count
+    return row
+
+
+_LIST_CACHE: dict = {}
+_LIST_CACHE_SECONDS = 600
+
+
+def _walked_list(kind, refresh, collect):
+    """A full walk takes tens of seconds, so the last complete one is kept for ten minutes."""
+    cached = _LIST_CACHE.get(kind)
+    if cached and not refresh and time.time() - cached[0] < _LIST_CACHE_SECONDS:
+        return cached[1], round(time.time() - cached[0])
+    data = collect()
+    if data.get("complete"):
+        _LIST_CACHE[kind] = (time.time(), data)
+    return data, 0
+
+
+def _with_moved_rooms(labels, head):
+    """A room that gets a message during the walk jumps to the top, past the rows still to be read.
+    head is the top of the list after the walk; rooms seen only there are put in front."""
+    def key(label):
+        row = _chat_row(label)
+        return row.get("kind"), row["title"], row.get("member_count")
+    seen = {key(label) for label in labels}
+    return [label for label in head if key(label) not in seen] + list(labels)
+
+
+@tool
+def kakao_list_chats(max_chats: int = 30, all_chats: bool = False, refresh: bool = False) -> Dict:
+    """List chat rooms from the Chats tab, most recent first, with the last message and its time.
+    Default reads the newest max_chats rooms (about 1 s per 10 rooms). all_chats=true walks the whole
+    list (about 4 s per 100 rooms) and is kept for 10 minutes; refresh=true walks again.
+    To find one room by name use kakao_search, which takes about a second."""
+    if max_chats < 1:
+        return {"error": "max_chats must be positive", "code": "invalid_argument"}
+    qt = _qt()
+    if not qt:
+        from . import controller as legacy
+        with operation():
+            data = legacy.list_chats_legacy(max_chats)
+        if data.get("success") is False:
+            return data
+        chats = data.get("chats", [])
+        return {"message": f"Found {len(chats)} chat(s)", "chats": chats, "partial": True}
+    if all_chats:
+        data, age = _walked_list("chats", refresh, lambda: qt.list_chats(True))
+        labels = _with_moved_rooms(data.get("chats", []), data.get("head", []))
+    else:
+        data, age = qt.list_chats(False, max_chats), 0
+        labels = data.get("chats", [])[:max_chats]
+    result = {"message": f"Found {len(labels)} chat(s)", "total": len(labels),
+              "chats": [_chat_row(label) for label in labels],
+              "partial": not data.get("complete", False)}
+    if all_chats:
+        result["cache_age_sec"] = age
+    return result
+
+
+@tool
+def kakao_list_friends(max_friends: Optional[int] = None, refresh: bool = False) -> Dict:
+    """List every friend from the Friends tab (new Qt KakaoTalk only).
+    Walks the whole list (about 3 s per 100 friends) and keeps it for 10 minutes; refresh=true walks again.
+    section is the heading the row was under (a favorite also appears under the main heading).
+    To find one person use kakao_search."""
+    if max_friends is not None and max_friends < 1:
+        return {"error": "max_friends must be positive", "code": "invalid_argument"}
+    qt = _qt()
+    if not qt:
+        return {"error": "The friend list needs the new (Qt) KakaoTalk for PC", "code": "unsupported_client"}
+    data, age = _walked_list("friends", refresh, qt.list_friends)
+    rows = []
+    for entry in data.get("friends", []):
+        name, _, status = (entry.get("name") or "").partition(", ")
+        row = {"name": name, "section": (entry.get("section") or "").split(", ")[0] or None}
+        if status:
+            row["status_message"] = status
+        if entry.get("kind", "").startswith("ContactMe"):
+            row["is_me"] = True
+        rows.append(row)
+    return {"message": f"Found {len(rows)} friend row(s)", "total": len(rows),
+            "friends": rows[:max_friends] if max_friends else rows,
+            "partial": not data.get("complete", False), "cache_age_sec": age}
+
+
+@tool
+def kakao_search(query: str) -> Dict:
+    """Find friends and chat rooms by name with KakaoTalk's own search box (about a second).
+    type is 'chat' or 'friend'; a chat's title is the exact name to pass to the other tools."""
+    if not query.strip():
+        return {"error": "query cannot be empty", "code": "invalid_argument"}
+    qt = _qt()
+    if not qt:
+        return {"error": "Search needs the new (Qt) KakaoTalk for PC", "code": "unsupported_client"}
+    results = []
+    for entry in qt.search(query).get("results", []):
+        label, kind = entry.get("name") or "", entry.get("kind") or ""
+        if kind.startswith("ChatRoom"):
+            results.append({"type": "chat", **_chat_row(label)})
+        elif kind.startswith("Contact"):
+            name, _, status = label.partition(", ")
+            results.append({"type": "friend", "name": name, **({"status_message": status} if status else {})})
+        else:
+            results.append({"type": "other", "label": label, "section": entry.get("section")})
+    return {"message": f"Found {len(results)} result(s) for '{query}'", "results": results}
+
+
+# ---------------------------------------------------------------- rooms
+
+@tool
+def kakao_open_room(room_name: str, focus: bool = False) -> Dict:
+    """Open a chat room window by its exact name (a friend's name opens the chat with that friend).
+    Other tools open rooms themselves; use this when the user wants to see the room (focus=true)."""
+    with operation():
+        room = delivery.resolve(room_name)
+        if focus:
+            controller.bring_window_to_front(room.hwnd)
+    return {"message": f"Opened '{room_name}'"}
+
+
+@tool
+def kakao_close_room(room_name: str) -> Dict:
+    """Close an open chat room window. This does not leave the chat room."""
+    if not room_name.strip():
+        return {"error": "room_name cannot be empty", "code": "invalid_argument"}
+    qt = _qt()
+    if qt:
+        if not qt.find_chat_window(room_name):
+            return {"message": f"'{room_name}' is not open"}
+        qt.close_chat_window(room_name)
+        return {"message": f"Closed '{room_name}'"}
+    from . import controller as legacy
+    with operation():
+        return legacy.close_chat_window(room_name)
+
+
+@tool
+def kakao_list_participants(room_name: str) -> Dict:
+    """List the members of a group chat room (opens the room's member panel for a moment)."""
+    if not room_name.strip():
+        return {"error": "room_name cannot be empty", "code": "invalid_argument"}
+    with operation():
+        delivery.resolve(room_name)
+        data = controller.list_participants(room_name)
+    participants = [{"name": p.get("name"), **({"role": p["role"]} if p.get("role") else {})}
+                    for p in data.get("participants", [])]
+    result = {"message": f"Found {len(participants)} participant(s) in '{room_name}'",
+              "count": len(participants), "participants": participants}
+    expected = data.get("expected")
+    if expected and expected != len(participants):
+        # The room's header says how many members it has; say so when the list came out shorter.
+        result.update(partial=True, member_count=expected)
+    return result
+
+
+# ---------------------------------------------------------------- reading
+
+def _read(room_name, read_mode, max_messages, since=None):
+    if since and not _qt():
+        raise delivery.DeliveryError("unsupported_client", "Reading by date needs the new (Qt) KakaoTalk for PC")
+    with operation():
+        delivery.resolve(room_name)
+        result = controller.read_chat_messages(room_name, read_mode, max_messages, **({"since": since} if since else {}))
+    if not result["success"]:
+        raise delivery.DeliveryError(result.get("code", "read_failed"), result["error"])
+    return result.get("parsed") or parser.parse_chat_text(result["raw_text"])
+
+
+def _day(text):
+    try:
+        return saving.day(text)
+    except ValueError as error:
+        raise delivery.DeliveryError("invalid_argument", str(error)) from None
+
+
+def _messages(room_name, max_messages, sender, contains, read_mode, date):
+    """The room's newest messages, or with date every message of that day, oldest first."""
+    day = _day(date)
+    parsed = _read(room_name, read_mode, max_messages, day)
+    if "ocr_lines" in parsed:
+        return parsed, None
+    messages = parser.enrich_messages(parsed["messages"])
+    if day:
+        messages = [m for m in messages if parser.date_to_iso(m.get("date")) == day]
+    messages = parser.filter_messages(messages, sender, contains)
+    if max_messages is not None:
+        messages = messages[-max_messages:]
+    return parsed, messages
+
+
+@tool
+def kakao_read_messages(room_name: str, max_messages: Optional[int] = None, sender: Optional[str] = None,
+                        contains: Optional[str] = None, read_mode: Optional[ReadMode] = None,
+                        date: Optional[str] = None) -> Dict:
+    """Read the newest messages of a chat room, oldest first. The room is opened if needed.
+    Without max_messages it returns what the room shows now (about 10 messages, under a second).
+    With max_messages it pages up through the room until that many are loaded (about 4 s per 100).
+    With date it returns that day's messages (pages up to the day's first message).
+    Each message has sender (null for my own messages), time, date, text and is_photo / is_file flags;
+    a bundle of photos sent together is one message with photo_count. date is null for messages above
+    the first date line reached: pass date to get one day's messages exactly.
+    read_mode 'background' (default) does not use the keyboard or clipboard. 'complete' copies the whole
+    loaded conversation through the clipboard: one fast step for long histories, but the room comes to
+    the front for a moment.
+
+    Args:
+        room_name: Exact chat room title.
+        max_messages: How many of the newest messages to return.
+        sender: Only messages from this sender.
+        contains: Only messages containing this text.
+        date: Only this day's messages: YYYY-MM-DD, 'today' or 'yesterday'.
+    """
+    if max_messages is not None and max_messages < 1:
+        return {"error": "max_messages must be positive", "code": "invalid_argument"}
+    parsed, messages = _messages(room_name, max_messages, sender, contains, read_mode, date)
+    if messages is None:
+        lines = [line for line in parsed["ocr_lines"] if not contains or contains.casefold() in line.casefold()]
+        return {"message": "Screen text only; senders are unknown", "room_name": room_name,
+                "ocr_lines": lines[-max_messages:] if max_messages else lines, "partial": True}
+    result = {"message": f"Read {len(messages)} message(s) from '{room_name}'", "room_name": room_name,
+              "messages": messages, "read_method": parsed.get("read_method", "clipboard")}
+    if parsed.get("notices"):
+        result["notices"] = parsed["notices"]
+    return result
+
+
+@tool
+def kakao_save_messages(room_name: str, output_dir: Optional[str] = None, max_messages: Optional[int] = None,
+                        date: Optional[str] = None) -> Dict:
+    """Save a chat room's messages to a text file and return its path. Reads like kakao_read_messages:
+    the newest max_messages (default 100), or with date every message of that day.
+
+    Args:
+        room_name: Exact chat room title.
+        output_dir: Folder to write into. Default: Documents/KakaoMCP_Messages.
+        date: YYYY-MM-DD, 'today' or 'yesterday'.
+    """
+    if max_messages is not None and max_messages < 1:
+        return {"error": "max_messages must be positive", "code": "invalid_argument"}
+    if max_messages is None and not date:
+        max_messages = 100
+    parsed, messages = _messages(room_name, max_messages, None, None, None, date)
+    if messages is None:
+        return {"error": "This KakaoTalk shows screen text only; messages cannot be saved", "code": "unsupported_client"}
+    folder = Path(output_dir or config.DEFAULT_MESSAGE_OUTPUT_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    label = _day(date) or time.strftime("%Y%m%d-%H%M%S")
+    path = folder / f"{saving.safe_name(room_name)}_{label}.txt"
+    path.write_text(saving.transcript(room_name, messages), encoding="utf-8-sig")
+    return {"message": f"Saved {len(messages)} message(s) from '{room_name}'", "path": str(path),
+            "count": len(messages), "first": messages[0].get("timestamp") if messages else None,
+            "last": messages[-1].get("timestamp") if messages else None}
+
+
+@tool
+def kakao_extract_links(room_name: str, max_messages: Optional[int] = None, unique: bool = True,
+                        contains: Optional[str] = None, read_mode: Optional[ReadMode] = None) -> Dict:
+    """Collect the URLs in a chat room's newest messages, with sender and time.
+    Reads like kakao_read_messages: the messages shown now, or the newest max_messages.
+
+    Args:
+        room_name: Exact chat room title.
+        contains: Only URLs containing this text.
+    """
+    if max_messages is not None and max_messages < 1:
+        return {"error": "max_messages must be positive", "code": "invalid_argument"}
+    parsed = _read(room_name, read_mode, max_messages)
+    if "ocr_lines" in parsed:
+        found = parser.find_urls("\n".join(parsed["ocr_lines"]))
+        links = [{"url": url} for url in (dict.fromkeys(found) if unique else found)]
+    else:
+        links = parser.extract_urls_from_messages(parser.enrich_messages(parsed["messages"]), unique=unique)
+    if contains:
+        links = [row for row in links if contains.casefold() in row["url"].casefold()]
+    return {"message": f"Found {len(links)} URL(s) in '{room_name}'", "links": links}
+
+
+def _save(room_name, output_dir, kinds, default_dir, *, limit, date, skip, time_limit_sec, layout, keep_names,
+          row_limit=0):
+    """Run the worker's save walk and tidy what it saved. Returns (rows, paths, facts)."""
+    qt = _qt()
+    if not qt:
+        raise delivery.DeliveryError("unsupported_client", "Saving from a room needs the new (Qt) KakaoTalk for PC")
+    day = _day(date)
+    folder = Path(output_dir) if output_dir else Path(default_dir) / saving.safe_name(room_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    budget = max(20, min(int(time_limit_sec), 900))
+    with operation():
+        delivery.resolve(room_name)
+        data = qt.save_media(room_name, str(folder), kinds, limit=limit, row_limit=row_limit, date=day, skip=skip,
+                             budget_sec=budget)
+    rows, paths, duplicates = saving.collect(data.get("posts", []), folder, layout=layout, keep_names=keep_names)
+    facts = {"output_dir": str(folder), "elapsed_sec": round(data.get("elapsed_ms", 0) / 1000, 1)}
+    if day:
+        facts["date"] = day
+        facts["complete"] = bool(data.get("complete"))
+        if not facts["complete"]:
+            # The day is walked in order, so a later call can pass over what this one handled.
+            facts["next_skip_posts"] = skip + int(data.get("handled", 0))
+    if data.get("stopped") and data["stopped"] != "limit":
+        facts["stopped"] = data["stopped"]
+    if data.get("unmatched_scrolls"):
+        facts["warning"] = "The room jumped while scrolling; compare the saved count with the room"
+        if day:
+            facts["complete"] = False
+    if duplicates:
+        facts["duplicates_removed"] = duplicates
+    return rows, paths, facts
+
+
+@tool
+def kakao_download_images(room_name: str, output_dir: Optional[str] = None, max_images: Optional[int] = None,
+                          date: Optional[str] = None, layout: Layout = "flat", skip_posts: int = 0,
+                          time_limit_sec: int = 90) -> Dict:
+    """Save photos from a chat room through KakaoTalk's own photo viewer (original files).
+    Without date: the newest photos, newest first, until max_images (default 10) are saved.
+    With date: every photo sent that day. A bundle of photos sent together is saved whole, about
+    0.5 s per photo. Files are named <date>_<time>_<sender>_<n>; posts lists what each message held.
+    A long day stops after time_limit_sec with complete=false: call again with
+    skip_posts=next_skip_posts and the same output_dir to continue.
+
+    Args:
+        room_name: Exact chat room title.
+        output_dir: Folder to save into. Default: Documents/KakaoMCP_Images/<room>.
+        max_images: Stop once this many photos are saved (a bundle is never split).
+        date: YYYY-MM-DD, 'today' or 'yesterday'.
+        layout: 'flat' puts every file in output_dir. 'folders' makes <date>/<time>_<sender>/ folders and
+            writes a photo list (CSV) and a thumbnail page (HTML) into each day folder (index_files).
+    """
+    if max_images is not None and max_images < 1:
+        return {"error": "max_images must be positive", "code": "invalid_argument"}
+    if skip_posts < 0:
+        return {"error": "skip_posts cannot be negative", "code": "invalid_argument"}
+    limit = max_images if max_images is not None else (0 if date else 10)
+    rows, paths, facts = _save(room_name, output_dir, ("photo", "bundle"), config.DEFAULT_IMAGE_OUTPUT_DIR,
+                               limit=limit, date=date, skip=skip_posts, time_limit_sec=time_limit_sec,
+                               layout=layout, keep_names=False)
+    videos = sum(row.get("status") == "video_skipped" for row in rows)
+    posts = [row for row in rows if row.get("status") not in ("video_skipped", "other_date")]
+    problems = [row for row in posts if row.get("status") != "saved"]
+    result = {"message": f"Saved {len(paths)} photo(s) from {sum(bool(row['files']) for row in posts)} message(s) "
+                         f"to {facts['output_dir']}", **facts, "images": paths, "posts": posts}
+    if layout == "folders" and paths:
+        base = Path(facts["output_dir"])
+        days = sorted({Path(path).relative_to(base).parts[0] for path in paths})
+        result["index_files"] = [str(file) for day in days for file in saving.write_index(base / day)]
+    if videos:
+        result["videos_not_saved"] = videos
+    if problems and not paths:
+        result["error"] = problems[0].get("error") or f"Photos could not be saved ({problems[0].get('status')})"
+    elif problems:
+        result["warning"] = f"{len(problems)} message(s) were not saved completely; see posts"
+    return result
+
+
+@tool
+def kakao_download_files(room_name: str, output_dir: Optional[str] = None, max_files: Optional[int] = None,
+                         date: Optional[str] = None, skip_posts: int = 0, time_limit_sec: int = 90) -> Dict:
+    """Save files (documents, archives ...) sent in a chat room, under their own names.
+    Without date: the newest files, newest first, until max_files (default 5). With date: that day's files.
+    A file already downloaded in KakaoTalk is copied from KakaoTalk's received-files folder; a file whose
+    download period is over is reported as not_available.
+
+    Args:
+        room_name: Exact chat room title.
+        output_dir: Folder to save into. Default: Documents/KakaoMCP_Files/<room>.
+        date: YYYY-MM-DD, 'today' or 'yesterday'.
+    """
+    if max_files is not None and max_files < 1:
+        return {"error": "max_files must be positive", "code": "invalid_argument"}
+    if skip_posts < 0:
+        return {"error": "skip_posts cannot be negative", "code": "invalid_argument"}
+    rows, paths, facts = _save(room_name, output_dir, ("file",), config.DEFAULT_FILE_OUTPUT_DIR,
+                               limit=0, row_limit=max_files if max_files is not None else (0 if date else 5),
+                               date=date, skip=skip_posts, time_limit_sec=time_limit_sec,
+                               layout="flat", keep_names=True)
+    folder = Path(facts["output_dir"])
+    files = []
+    for row in rows:
+        entry = {key: row[key] for key in ("date", "time", "sender", "file_name", "size") if row.get(key)}
+        if row["files"]:
+            entry.update(status="saved", path=str(folder / row["files"][0]))
+        elif row.get("status") == "already_downloaded":
+            source = saving.received_file(row.get("file_name"))
+            if source:
+                entry.update(status="saved", path=str(saving.copy_into(source, folder)), copied_from=str(source))
+            elif row.get("outgoing"):
+                entry.update(status="sent_from_this_pc", note="You sent this file; KakaoTalk keeps no separate copy")
+            else:
+                entry.update(status="already_downloaded",
+                             note="Downloaded in KakaoTalk before, but not found in its received-files folder")
+        else:
+            entry.update(status=row.get("status") or "failed", **({"error": row["error"]} if row.get("error") else {}))
+        files.append(entry)
+    saved = [entry["path"] for entry in files if entry.get("path")]
+    result = {"message": f"Saved {len(saved)} of {len(files)} file(s) to {facts['output_dir']}", **facts,
+              "paths": saved, "files": files}
+    failed = [entry for entry in files if entry["status"] == "failed"]
+    if failed and not saved:
+        result["error"] = failed[0].get("error") or "The file could not be saved"
+    return result
+
+
+# ---------------------------------------------------------------- sending
+
+@tool
+def kakao_send_message(room_name: str, message: str) -> Dict:
+    """Send a text message to one chat room (exact room title or a friend's name). Sends once."""
+    return delivery.deliver('text', [(room_name, message)])
+
+
+@tool
+def kakao_send_bulk(room_names: list[str], message: str, interval_sec: float = 0.3) -> Dict:
+    """Send the same text message to several chat rooms, one after another.
+    A room that cannot be opened is reported as 'not_sent' and the remaining rooms still get the message."""
+    return delivery.deliver('text', [(room, message) for room in room_names], interval=max(0.0, interval_sec))
+
+
+@tool
+def kakao_send_file(room_name: str, file_paths: list[str]) -> Dict:
+    """Send files of any type to a chat room by absolute path (about 2 s per file)."""
+    return delivery.deliver('file', [(room_name, path) for path in file_paths])
+
+
+@tool
+def kakao_send_image(room_name: str, image_paths: list[str]) -> Dict:
+    """Send photos (jpg, png, gif, bmp, webp) to a chat room by absolute path so they show as pictures."""
+    return delivery.deliver('image', [(room_name, path) for path in image_paths])
+
+
+@tool
+def kakao_send_mention(room_name: str, mention_name: str, message: str) -> Dict:
+    """Send a message that mentions (@) one member of a group chat. mention_name is the member's exact name.
+    The room comes to the front while the mention is picked."""
+    return delivery.deliver('mention', [(room_name, message)], mention=mention_name)
+
+
+# ---------------------------------------------------------------- keyword monitor
+
+@tool
+def kakao_start_monitor(room_name: str, keywords: list[str], poll_interval_sec: float = 5.0) -> Dict:
+    """Watch a chat room for new messages containing any of the keywords ("*" matches every new message).
+    The room window must stay open. Collect matches with kakao_get_monitor_events.
+
+    Args:
+        room_name: Exact chat room title.
+        keywords: Words to watch for (case-insensitive).
+        poll_interval_sec: Seconds between checks (minimum 3).
+    """
+    if not keywords:
+        return {"error": "keywords cannot be empty", "code": "invalid_argument"}
+    with operation():
+        delivery.resolve(room_name)
+    result = controller._chat_monitor.start(room_name, keywords, poll_interval_sec, None)
+    if not result["success"]:
+        return {"error": result["error"]}
+    return {"message": result["message"], "baseline_ready": result["baseline_ready"]}
+
+
+@tool
+def kakao_stop_monitor(room_name: Optional[str] = None) -> Dict:
+    """Stop watching one chat room, or every watched room when room_name is omitted."""
+    monitor = controller._chat_monitor
+    result = monitor.stop(room_name) if room_name is not None else monitor.stop()
+    if not result["success"]:
+        return {"error": result["error"]}
+    return {"message": result["message"], **({"stopped_rooms": result["stopped_rooms"]}
+                                             if "stopped_rooms" in result else {})}
+
+
+@tool
+async def kakao_get_monitor_events(wait_sec: float = 0, room_name: Optional[str] = None) -> Dict:
+    """Return keyword matches found since the last call, for one room or all watched rooms.
+    Each event has the keyword, the matching message and the last 10 messages for context.
+    wait_sec (up to 45) waits for a new event instead of returning at once."""
+    monitor = controller._chat_monitor
+    arguments = (wait_sec,) if room_name is None else (wait_sec, room_name)
+    events = await asyncio.to_thread(monitor.get_events, *arguments) if wait_sec > 0 else monitor.get_events(*arguments)
+    status = monitor.status() if room_name is None else monitor.status(room_name)
+    running = monitor.is_running if room_name is None else bool(status.get("monitoring"))
+    return {"monitoring": running, "event_count": len(events), "events": events, "status": status}
+
+
+def main():
+    if sys.stderr is None:
+        # Started without a console and without an error pipe: give the logging somewhere to go.
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    if sys.argv[1:] == ["--version"]:
+        print(__version__)
+        return
+    if sys.argv[1:2] and sys.argv[1] in ("--clients", "--connect", "--disconnect"):
+        from . import clients
+        raise SystemExit(clients.main(sys.argv[1:]))
+    if sys.argv[1:] == ["--diagnose"]:
+        report = kakao_health_check()
+        print(json.dumps(report, indent=2, ensure_ascii=True))
+        raise SystemExit(0 if report.get("running") else 1)
+    app.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
