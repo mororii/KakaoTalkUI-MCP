@@ -701,6 +701,7 @@ foreach($method in 'PostClick','DoubleClick','Type','Tap','MenuWindows','GiveBac
 if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'A guard that was not set must give back no window'}
 [KakaoMsg]::Guard([IntPtr]::Zero,$PID)
 if([KakaoMsg]::Unguard() -ne [IntPtr]::Zero){throw 'There is nothing to guard without a window the user is in'}
+if([KakaoMsg]::Unseen()){throw 'The desktop these tests run on is the one the user types on: windows are not woken here'}
 'InitializeMsg C# and guard scenarios passed'
 
 # Lock mode: the main window shows only boxes for the lock code. Tools must say so instead of
@@ -739,6 +740,101 @@ if(LockFailure){throw 'Without a main window there is no lock screen to report'}
 $script:noMain=$false
 'Lock mode scenarios passed'
 
+# Typing the lock code (a code given in the MCP settings): one digit first, the rest only when the
+# screen reacted; one try, and the code itself never appears in an error.
+$fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Unlock'},$true)
+if(-not $fnAst){throw 'Missing function: Unlock'}
+foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+ if($command.GetCommandName() -notin 'LockScreen','TypingBoxes','LockBoxes','PostText','WaitFor','Main'){throw "Unexpected command in Unlock: $command"}
+}
+. ([scriptblock]::Create($fnAst.Extent.Text))
+$lockWindow=[pscustomobject]@{Current=[pscustomobject]@{NativeWindowHandle=77}}
+function Main {$lockWindow}
+function LockBoxes($w){$script:marks}
+function WaitFor($lookup,[int]$milliseconds){$found=@(& $lookup); if($found.Count -and $found[0]){return $found}}
+function PostText($hwnd,[string]$text){
+ if([int]$hwnd -ne 77){throw 'Digits must go to the lock window'}
+ $script:typed+=,$text
+ & $script:screen $text
+ $true
+}
+function New-LockTrial([scriptblock]$screen){
+ $script:boxes=@($true,$true,$true,$true); $script:marks='10 00 00 00'; $script:typed=@(); $script:failure=$null; $script:screen=$screen
+}
+New-LockTrial {param($text) if($script:typed.Count -eq 1){$script:marks='10 10 00 00'}else{$script:boxes=@()}}
+$opened=Unlock $lockWindow '4071'
+if($opened.locked -or $opened.typed -ne 4){throw 'An accepted lock code should report an open KakaoTalk'}
+if(($script:typed -join '|') -cne '4|071'){throw "One digit first, then the rest: $($script:typed -join '|')"}
+New-LockTrial {param($text)}
+$script:boxes=@()
+$opened=Unlock $lockWindow '4071'
+if($opened.locked -or $opened.typed -ne 0 -or $script:typed.Count){throw 'Nothing is typed into a KakaoTalk that is not locked'}
+foreach($bad in '407','40711','40a1',''){
+ New-LockTrial {param($text)}
+ $message=$null; try {$null=Unlock $lockWindow $bad} catch {$message=$_.Exception.Message}
+ if($message -notmatch '4 digits' -or $script:typed.Count){throw "A code that does not fit the boxes is never typed: '$bad'"}
+ if($script:failure.code -cne 'lock_code_invalid'){throw 'A code that does not fit should have its own failure code'}
+}
+New-LockTrial {param($text)}
+$message=$null; try {$null=Unlock $lockWindow '4071'} catch {$message=$_.Exception.Message}
+if($message -notmatch 'did not take' -or ($script:typed -join '|') -cne '4'){throw 'A screen that does not react gets one digit and no more'}
+if($script:failure.code -cne 'kakaotalk_locked' -or $script:failure.error -match '4071'){throw 'A screen that does not react stays "locked", without the code in the message'}
+New-LockTrial {param($text) if($script:typed.Count -eq 1){$script:marks='10 10 00 00'}else{$script:marks='10 00 00 00'}}
+$message=$null; try {$null=Unlock $lockWindow '4071'} catch {$message=$_.Exception.Message}
+if($message -notmatch 'did not accept' -or ($script:typed -join '') -cne '4071'){throw 'A refused code is typed once and reported'}
+if($script:failure.code -cne 'lock_code_refused' -or $script:failure.error -match '4071' -or $message -match '4071'){throw 'A refused code has its own failure code and is not repeated in the message'}
+'Lock code scenarios passed'
+
+# Before KakaoTalk is asked to exit (a move to or from the workspace): which open rooms hold text that
+# was typed and not sent? A room whose box cannot be read counts as unknown, never as empty.
+$fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Drafts'},$true)
+if(-not $fnAst){throw 'Missing function: Drafts'}
+foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+ if($command.GetCommandName() -notin 'OpenChats','DraftBox','WaitFor','Value'){throw "Unexpected command in Drafts: $command"}
+}
+. ([scriptblock]::Create($fnAst.Extent.Text))
+function New-MockChat([string]$name,$draft){@{Current=@{Name=$name};draft=$draft}}
+function OpenChats {$script:chats}
+function DraftBox($w){if($null -ne $w.draft){$w}}
+function WaitFor($lookup,[int]$milliseconds){@(& $lookup)}
+function Value($e){@{Current=@{Value=$e.draft}}}
+$script:chats=@()
+$held=Drafts
+if($held.open -ne 0 -or @($held.rooms).Count -or @($held.unknown).Count){throw 'No open room holds nothing'}
+$script:chats=@((New-MockChat '가' ''),(New-MockChat '나' '보내려던 글'),(New-MockChat '다' ' '),(New-MockChat '라' $null))
+$held=Drafts
+if($held.open -ne 4){throw 'Every open room is looked at'}
+if((@($held.rooms) -join ',') -ne '나,다'){throw "Rooms with typed text are named (a space is text too): $(@($held.rooms) -join ',')"}
+if((@($held.unknown) -join ',') -ne '라'){throw 'A room whose box cannot be read is unknown, not empty'}
+'Draft scenarios passed'
+
+# The button's notices: the chat rows in view and the unread count KakaoTalk draws on each. Nothing is
+# typed or scrolled, and the chat list is brought up only when the caller says nobody is looking (the
+# workspace).
+$fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Unread'},$true)
+if(-not $fnAst){throw 'Missing function: Unread'}
+foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+ if($command.GetCommandName() -notin 'Main','MainList','ChatTab','UnreadRows','ChatRowParts'){throw "Unexpected command in Unread: $command"}
+}
+if('unread' -notin $clauseNames){throw 'Missing switch clause: unread'}
+. ([scriptblock]::Create($fnAst.Extent.Text))
+function Main {'main'}
+function MainList($w,[string]$prefix){if($script:listShown){'list'}}
+function ChatTab($w){$script:tabPressed++;$script:listShown=$script:tabOpens}
+function UnreadRows($list){$script:unreadRows}
+function ChatRowParts([string]$label){@{title=($label -split ', ')[0]}}
+$script:listShown=$false;$script:tabOpens=$true;$script:tabPressed=0;$script:unreadRows=@()
+$seen=Unread $false
+if($seen.shown -or @($seen.rows).Count -or $script:tabPressed){throw 'A main window that shows another tab is left as it is'}
+$script:unreadRows=@(@{name='가, 안읽은 메시지 2개, 글, 오후 1:02';count='2'},@{name='나, 글, 어제';count=$null},@{name='다, 글, 어제';count='300+'})
+$seen=Unread $true
+if(-not $seen.shown -or $script:tabPressed -ne 1){throw 'Where nobody looks the chat list is brought up'}
+if((@($seen.rows | ForEach-Object {"$($_.title)=$($_.unread)"}) -join ',') -cne '가=2,나=0,다=300'){throw "Every row in view with its count: $(@($seen.rows | ForEach-Object {"$($_.title)=$($_.unread)"}) -join ',')"}
+$script:listShown=$false;$script:tabOpens=$false
+$seen=Unread $true
+if($seen.shown -or @($seen.rows).Count){throw 'A chat list that does not come up (lock screen) is "not shown", not "no unread"'}
+'Unread scenarios passed'
+
 # The room's file button: found by its name in either language, and only while it can be pressed.
 # The self check uses the same finder as sending a file, so it tells when an update renamed the button.
 $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'FileButtons'},$true)
@@ -772,3 +868,44 @@ if(-not $sendHit -or $sendHit.cx -ne 150 -or $sendHit.cy -ne 146){
  throw "Expected popup send button at (150,146), got: $($sendHit | ConvertTo-Json -Compress)"
 }
 'FindLegacyPopupSendCenter isolated scenarios passed'
+
+# No main window. KakaoTalk that is starting shows its login window for a moment, then nothing, then the
+# main window: a request waits for it, once. What cannot be waited out is said with a code of its own and
+# with what KakaoTalk shows instead (an AI tool that read "main window not found" ended KakaoTalk by force).
+foreach($fnName in @('Main','MainNow','MainMissing','CodeOf')){
+ $fnAst=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName}.GetNewClosure(),$true)
+ if(-not $fnAst){throw "Missing function: $fnName"}
+ foreach($command in $fnAst.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)){
+  if($command.GetCommandName() -notin 'MainNow','MainMissing','Windows','Where-Object','ForEach-Object','Start-Sleep'){throw "Unexpected command in ${fnName}: $command"}
+ }
+ if($fnName -ne 'MainNow'){. ([scriptblock]::Create($fnAst.Extent.Text))}
+}
+function Start-Sleep{$script:slept++}
+function MainNow {$script:looks++; if($script:looks -lt $script:comesAt){throw 'KakaoTalk main window not found (its windows now: none).'}; 'main'}
+$script:mainMissing=$false;$script:slept=0;$script:looks=0;$script:comesAt=3
+if((Main) -cne 'main' -or $script:looks -ne 3 -or $script:slept -ne 2){throw "A main window that comes a moment later is waited for: looks=$($script:looks) slept=$($script:slept)"}
+$script:looks=0;$script:slept=0;$script:comesAt=100000
+$message=$null; try {$null=Main} catch {$message=$_.Exception.Message}
+if($message -notmatch 'main window not found' -or -not $script:mainMissing -or $script:looks -lt 5){throw "A main window that does not come is an error after the wait: $message"}
+$script:looks=0;$script:slept=0
+$message=$null; try {$null=Main} catch {$message=$_.Exception.Message}
+if($script:looks -ne 1 -or $script:slept -ne 0){throw 'The wait is spent once a request, not at every look'}
+function New-MockTop([string]$class){@{Current=@{ClassName=$class}}}
+function Windows {$script:tops}
+$script:tops=@((New-MockTop 'LoginWindow_QMLTYPE_12'),(New-MockTop 'UAC Input Indicator'))
+$said=MainMissing
+if($said -notmatch 'login window' -or $said -notmatch 'logs in'){throw "The login window is named: $said"}
+if((CodeOf $said) -cne 'kakaotalk_login'){throw "The login window has its own code: $(CodeOf $said)"}
+$script:tops=@((New-MockTop 'NormalChatWindow_QMLTYPE_9'))
+$said=MainMissing
+if($said -notmatch '^KakaoTalk main window not found' -or $said -notmatch 'NormalChatWindow' -or $said -match 'QMLTYPE'){throw "What KakaoTalk shows instead is said: $said"}
+if($said -notmatch 'kakao_workspace' -or $said -notmatch 'never end'){throw "And how to restart it properly: $said"}
+if((CodeOf $said) -cne 'main_window_missing'){throw "No main window has its own code: $(CodeOf $said)"}
+$script:tops=@()
+if((MainMissing) -notmatch 'its windows now: none'){throw 'No window at all is said too'}
+foreach($pair in @(@('Multiple open rooms have this name','room_ambiguous'),@("Expected one open chat named 'x'; found 2",'room_ambiguous'),
+                   @('The room has an existing draft','draft_exists'),@('Target room window changed','room_changed'),
+                   @("Expected one open chat named 'x'; found 0",'room_not_found'),@('Search input not found','target_not_verified'))){
+ if((CodeOf $pair[0]) -cne $pair[1]){throw "The other codes are as before: '$($pair[0])' gave $(CodeOf $pair[0])"}
+}
+'Main window scenarios passed'

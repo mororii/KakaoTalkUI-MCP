@@ -130,13 +130,18 @@ def press_first_button(dialog, parts):
         win32gui.PostMessage(dialog, win32con.WM_COMMAND, win32gui.GetDlgCtrlID(buttons[0]['hwnd']), buttons[0]['hwnd'])
 
 
+SETTINGS = ('카카오톡 Workspace 설정', 'KakaoTalk Workspace settings')
+
+
 def drive_wizard(out, record):
-    record.update(pages=[], dialogs=[], closed=False)
+    record.update(pages=[], dialogs=[], closed=False, settings_window=None)
     started = time.monotonic()
     seen, last, pressed, tries = False, None, 0.0, 0
     while time.monotonic() - started < 360:
         tops = windows()
         for hwnd, kind, title in tops:
+            if kind == '#32770' and title in SETTINGS:  # what [마침] opens when the Workspace is on: looked at below
+                continue
             if kind == '#32770':  # a message box: the wizard should show none
                 parts = controls(hwnd)
                 record['dialogs'].append(box_facts(hwnd, title, parts))
@@ -179,6 +184,15 @@ def drive_wizard(out, record):
             pressed, tries = time.monotonic(), tries + 1
         time.sleep(0.25)
     record['seconds'] = round(time.monotonic() - started, 1)
+    # With the Workspace on, [마침] opens its settings window (for the lock code). It is noted and closed, unsaved.
+    deadline = time.monotonic() + 12
+    while record['closed'] and not record['settings_window'] and time.monotonic() < deadline:
+        for hwnd, kind, title in windows():
+            if kind == '#32770' and title in SETTINGS:
+                record['settings_window'] = title
+                picture(hwnd, out / 'settings.png')
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        time.sleep(0.3)
 
 
 def drive_box(out, record):
@@ -276,7 +290,16 @@ def main():
     def read(path):
         return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
 
+    def screen_set():
+        """What this PC's settings window says about the Workspace: 'hidden', 'normal' or None (never chosen)."""
+        try:
+            kept = json.loads((Path(os.environ['LOCALAPPDATA']) / 'KakaoTalkUI-MCP' / 'settings.json').read_text(encoding='utf-8'))
+            return kept.get('screen') if kept.get('screen') in ('hidden', 'normal') else None
+        except (OSError, ValueError):
+            return None
+
     real_before = {tool: ic.fingerprint(path) for tool, path in ic.real_settings().items()}
+    screen_before = screen_set()
     name = f'kui-wizard-{os.getpid()}'
     desktop = win32service.CreateDesktop(name, 0, win32con.MAXIMUM_ALLOWED, None)
     try:
@@ -307,9 +330,16 @@ def main():
               marks=[line.split(' - ')[0] for line in shown if line.startswith('[')])
         check(not seen.get('dialogs'), 'wizard: no error or question box appeared', boxes=seen.get('dialogs'))
         log = (root / 'wizard.log').read_text(encoding='utf-8-sig', errors='replace') if (root / 'wizard.log').is_file() else ''
-        check(seen.get('closed') and code == 0 and log.count('-- Run entry --') == 1 and 'ShellExec' not in log,
-              'wizard: [마침] closed it, setup ended with 0 and started only the connecting step',
-              exit=code, run_entries=log.count('-- Run entry --'), seconds=seen.get('seconds'))
+        # The tasks page shows what this PC's settings say (the Workspace on where nothing was chosen), and that
+        # is what setup writes. With it on, [마침] also opens the settings window.
+        wrote = 'hidden' if '--workspace use hidden' in log else 'normal' if '--workspace use normal' in log else None
+        entries = log.count('-- Run entry --')
+        check(seen.get('closed') and code == 0 and 'ShellExec' not in log and wrote == (screen_before or 'hidden')
+              and entries == (4 if wrote == 'hidden' else 3) and bool(seen.get('settings_window')) == (wrote == 'hidden'),
+              'wizard: [마침] closed it, setup ended with 0 and started the connecting step, the Workspace choice its page showed, '
+              'the look for hidden KakaoTalk and, with the Workspace on, its settings window',
+              exit=code, run_entries=entries, wrote=wrote, set_before=screen_before, settings_window=bool(seen.get('settings_window')),
+              seconds=seen.get('seconds'))
         files = ic.compare_payload(app) if app.is_dir() else {'missing_count': -1, 'different_count': -1}
         # Windows puts the group in the real Start menu whatever APPDATA says; the trial has its own group name
         groups = [Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs' / display,
@@ -317,7 +347,7 @@ def main():
         group = next((folder for folder in groups if folder.is_dir()), None)
         links = ic.shortcuts(group) if group else {}
         guide = links.get('사용 안내') or {}
-        check(not files['missing_count'] and not files['different_count'] and len(links) == 4
+        check(not files['missing_count'] and not files['different_count'] and len(links) == 7
               and guide.get('target', '').lower().endswith('pythonw.exe') and '--guide' in guide.get('arguments', ''),
               'wizard: every file is installed and the Start menu guide entry starts the program', shortcuts=sorted(links),
               guide=guide.get('arguments'), missing=files['missing_count'], different=files['different_count'])
@@ -354,8 +384,10 @@ def main():
     finally:
         desktop.CloseDesktop()
     real_after = {tool: ic.fingerprint(path) for tool, path in ic.real_settings().items()}
-    check(all((real_before[tool] or {}).get('sha256') == (after or {}).get('sha256') for tool, after in real_after.items()),
-          "this PC's real settings files did not change")
+    check(all((real_before[tool] or {}).get('sha256') == (after or {}).get('sha256') for tool, after in real_after.items())
+          and screen_set() == (screen_before or 'hidden'),
+          "this PC's real settings files did not change, and its Workspace setting is what it was (on, where nothing was chosen)",
+          workspace_setting=screen_set())
     report['failures'] = failures
     (root / 'wizard-check.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str) + '\n', encoding='utf-8')
     print(f"checks {len(report['checks'])}, failures {failures}")

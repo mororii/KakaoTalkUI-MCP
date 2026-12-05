@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kakaotalk-mcp"
-version = "1.3.0"
+version = "1.4.0"
 description = "MCP server that drives the KakaoTalk PC app through Windows UI Automation"
 readme = "README.md"
 requires-python = ">=3.10"

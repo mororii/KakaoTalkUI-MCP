@@ -618,11 +618,46 @@ function Windows {
  $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$request.process_id)
  @([System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,$condition))
 }
-function Main {
- if('KakaoUia' -as [type]){return [KakaoUia]::FindMainWindow([int]$request.process_id)}
+function MainMissing {
+ # KakaoTalk shows no main window (or more than one): what to say, from what it shows instead. A main
+ # window that was closed is opened again before a request gets here (qt_controller.reopen_main).
+ $classes=@()
+ try {$classes=@(Windows | ForEach-Object {[string]$_.Current.ClassName -replace '_QMLTYPE_\d+$',''})} catch {}
+ if(@($classes | Where-Object {$_ -like 'LoginWindow*'}).Count){
+  return 'KakaoTalk shows its login window: it is not logged in, or has only just started. Nothing was done. The user logs in in the KakaoTalk window; then call again.'
+ }
+ $seen=if($classes.Count){$classes -join ', '}else{'none'}
+ "KakaoTalk main window not found (its windows now: $seen). Nothing was done. If KakaoTalk has only just started, call again in a few seconds. If it stays so, kakao_workspace `"show`" or `"hide`" restarts KakaoTalk properly; never end the KakaoTalk process yourself."
+}
+function MainNow {
+ if('KakaoUia' -as [type]){
+  try {return [KakaoUia]::FindMainWindow([int]$request.process_id)} catch {throw (MainMissing)}
+ }
  $w = @(Windows | Where-Object {$_.Current.ClassName -like 'MainWindow*'})
- if($w.Count -ne 1){throw 'KakaoTalk main window not found'}
+ if($w.Count -ne 1){throw (MainMissing)}
  $w[0]
+}
+function Main {
+ # KakaoTalk that is starting shows its login window for a moment, then nothing, then the main window. A
+ # request that comes in then waits for it, once (a request asks for the main window many times).
+ $deadline=[DateTime]::UtcNow.AddMilliseconds($(if($script:mainMissing){0}else{3000}))
+ while($true){
+  try {return (MainNow)}
+  catch {
+   if([DateTime]::UtcNow -ge $deadline){$script:mainMissing=$true;throw}
+   Start-Sleep -Milliseconds 150
+  }
+ }
+}
+function CodeOf([string]$message){
+ # The code of a failure that brought none of its own.
+ if($message -match 'login window'){return 'kakaotalk_login'}
+ if($message -match 'main window not found'){return 'main_window_missing'}
+ if($message -match 'multiple|ambiguous|found (?:[2-9]|[1-9][0-9]+)\b'){return 'room_ambiguous'}
+ if($message -match 'existing draft'){return 'draft_exists'}
+ if($message -match 'window changed|room changed'){return 'room_changed'}
+ if($message -match 'found 0|room not found'){return 'room_not_found'}
+ 'target_not_verified'
 }
 function TypingBoxes($w){
  # One answer for each box to type in that the window shows: is it a password box?
@@ -644,6 +679,90 @@ function LockFailure {
   }
  } catch {}
  $null
+}
+function LockBoxes($w){
+ # The lock-code boxes as the screen shows them now, one mark for each: can it be typed in, has it the caret.
+ $edit=New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+ (@($w.FindAll([System.Windows.Automation.TreeScope]::Descendants,$edit)) | ForEach-Object {"$([int]$_.Current.IsEnabled)$([int]$_.Current.HasKeyboardFocus)"}) -join ' '
+}
+function Unlock($w,[string]$code){
+ # Type the lock code the user put in the MCP settings, as window messages. One digit first: the
+ # rest only when the screen reacted, so a screen that is not what it seems gets one key at most.
+ # One try: a code KakaoTalk does not accept is reported and never typed again by this request.
+ # The code is not written into any message.
+ if(-not (LockScreen $w)){return @{locked=$false;typed=0}}
+ $count=@(TypingBoxes $w).Count
+ if($code -notmatch '^[0-9]+$' -or $code.Length -ne $count){
+  $script:failure=@{code='lock_code_invalid';error="The lock code must be $count digits"}
+  throw $script:failure.error
+ }
+ $hwnd=[IntPtr]$w.Current.NativeWindowHandle
+ $before=LockBoxes $w
+ [void](PostText $hwnd $code.Substring(0,1))
+ if(-not (WaitFor {(LockBoxes $w) -cne $before} 1500)){
+  $script:failure=@{code='kakaotalk_locked';error='The lock screen did not take a typed digit. One digit was typed and nothing more.'}
+  throw $script:failure.error
+ }
+ [void](PostText $hwnd $code.Substring(1))
+ if(-not (WaitFor {try {-not (LockScreen (Main))} catch {$false}} 8000)){
+  $script:failure=@{code='lock_code_refused';error='KakaoTalk did not accept the lock code. It was typed once and is not typed again.'}
+  throw $script:failure.error
+ }
+ @{locked=$false;typed=$code.Length}
+}
+function OpenChats {
+ if('KakaoUia' -as [type]){@([KakaoUia]::FindChatWindows([int]$request.process_id,$null))}
+ else{@(Windows | Where-Object {$_.Current.ClassName -match 'ChatWindow'})}
+}
+function DraftBox($w){
+ $boxes=if('KakaoUia' -as [type]){@([KakaoUia]::FindByClassPrefix($w,'TextObjectTextArea'))}else{@(Children $w | Where-Object {$_.Current.ClassName -like 'TextObjectTextArea*'})}
+ if($boxes.Count -eq 1){$boxes[0]}
+}
+function Drafts {
+ # Which open rooms hold text typed and not sent. Nothing is pressed or typed. A room that does not show
+ # its box (it shows nothing for a moment after it opens) is unknown, not empty.
+ $held=@(); $unknown=@(); $chats=@(OpenChats)
+ foreach($w in $chats){
+  $box=@(WaitFor {DraftBox $w} 1500)
+  if(-not $box.Count){$unknown+=[string]$w.Current.Name; continue}
+  if([string](Value $box[0]).Current.Value -ne ''){$held+=[string]$w.Current.Name}
+ }
+ @{open=$chats.Count;rooms=@($held);unknown=@($unknown)}
+}
+function UnreadRows($list){
+ # Each chat row in view with the text of the count KakaoTalk draws on it ($null: no unread messages).
+ $AE=[System.Windows.Automation.AutomationElement];$CT=[System.Windows.Automation.ControlType]
+ $cache=[System.Windows.Automation.CacheRequest]::new()
+ foreach($p in $AE::NameProperty,$AE::IsOffscreenProperty,$AE::ControlTypeProperty){$cache.Add($p)}
+ $cache.TreeScope=[System.Windows.Automation.TreeScope]::Element -bor [System.Windows.Automation.TreeScope]::Children
+ $scope=$cache.Activate()
+ try {
+  # The provider throws while rows are being created or destroyed; a short retry rides that out.
+  for($attempt=0;;$attempt++){
+   try {$all=@($list.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new($AE::ControlTypeProperty,$CT::ListItem)));break}
+   catch {if($attempt -ge 5){throw};Start-Sleep -Milliseconds 90}
+  }
+ } finally {$scope.Dispose()}
+ foreach($e in $all){
+  if($e.Cached.IsOffscreen){continue}
+  $count=$null
+  foreach($part in $e.CachedChildren){if($part.Cached.ControlType -eq $CT::Text -and [string]$part.Cached.Name -match '^\d'){$count=[string]$part.Cached.Name;break}}
+  @{name=[string]$e.Cached.Name;count=$count}
+ }
+}
+function Unread([bool]$select){
+ # The chat rows in view and the unread count on each. Nothing is typed or scrolled, and the chat list
+ # is brought up only when $select is set. shown=$false: the chat list is not on screen (not "no unread").
+ $w=Main
+ $list=MainList $w 'ChatRoomList'
+ if(-not $list -and $select){ChatTab $w;$list=MainList $w 'ChatRoomList'}
+ if(-not $list){return @{shown=$false;rows=@()}}
+ $rows=@(foreach($row in @(UnreadRows $list)){
+  $count=0
+  if([string]$row.count -match '^(\d+)'){$count=[int]$Matches[1]}
+  @{title=[string](ChatRowParts $row.name).title;unread=$count}
+ })
+ @{shown=$true;rows=$rows}
 }
 function Room($name) {
  $w = if('KakaoUia' -as [type]){@([KakaoUia]::FindChatWindows([int]$request.process_id,$name))}else{@(Windows | Where-Object {$_.Current.ClassName -match 'ChatWindow' -and $_.Current.Name -ceq $name})}
@@ -1695,6 +1814,7 @@ public static class KakaoMsg {
  // arrive this way; a paragraph separator (U+2029) arrives as a line break.
  public static bool Type(IntPtr h,string text){
   int n=0;
+  Wake(h);
   foreach(char c in text){
    if(!PostMessageW(h,0x0102,new IntPtr(c),new IntPtr(1)))return false;
    if(++n%200==0)Thread.Sleep(15);
@@ -1705,6 +1825,7 @@ public static class KakaoMsg {
  public static bool Tap(IntPtr h,int key,int count){
   int scan=key==8?0x0E:key==9?0x0F:key==0x28?0x50:0x4F,extended=(key==8||key==9)?0:1<<24;
   IntPtr down=new IntPtr((scan<<16)|extended|1),up=new IntPtr(unchecked((int)(0xC0000001u|(uint)(scan<<16)|(uint)extended)));
+  Wake(h);
   for(int i=0;i<count;i++){
    if(!PostMessageW(h,0x0100,new IntPtr(key),down)||!PostMessageW(h,0x0101,new IntPtr(key),up))return false;
    if((i+1)%200==0)Thread.Sleep(15);
@@ -1753,6 +1874,34 @@ public static class KakaoMsg {
  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from,uint to,bool attach);
  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+ [DllImport("user32.dll")] static extern IntPtr SetActiveWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr h);
+ [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+ [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+ [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr o,int index,StringBuilder s,int bytes,out int needed);
+ static string DesktopName(IntPtr desktop){var s=new StringBuilder(256);int needed;return GetUserObjectInformationW(desktop,2,s,512,out needed)?s.ToString():null;}
+ // True on a desktop other than the one the user sees and types on (KakaoTalk moved to the workspace).
+ static int unseen=-1;
+ public static bool Unseen(){
+  if(unseen<0){
+   IntPtr input=OpenInputDesktop(0,false,1);
+   if(input==IntPtr.Zero)return false;   // a locked PC: cannot tell now, ask again next time
+   try{string mine=DesktopName(GetThreadDesktop(GetCurrentThreadId())),theirs=DesktopName(input);unseen=(mine!=null&&theirs!=null&&mine!=theirs)?1:0;}
+   finally{CloseDesktop(input);}
+  }
+  return unseen==1;
+ }
+ // On such a desktop KakaoTalk takes typed keys only in the window that is active there (a room that
+ // opened took that from the main window), so the window is made the active one first. Nobody is there
+ // to take the keyboard from. On the user's own desktop nothing is done: typing works behind the
+ // program in use, and activating would disturb it.
+ static void Wake(IntPtr h){
+  if(!Unseen())return;
+  uint pid,thread=GetWindowThreadProcessId(h,out pid),me=GetCurrentThreadId();
+  if(thread==0||thread==me||!AttachThreadInput(me,thread,true))return;
+  try{SetActiveWindow(h);SetFocus(h);}finally{AttachThreadInput(me,thread,false);}
+ }
  // Put a window in front without touching the keyboard. Windows refuses a background process, so
  // borrow the right from the window that is in front now. (The old way, a tap of the Alt key,
  // leaves that window stuck in its menu and KakaoTalk rooms then show no content.)
@@ -2894,6 +3043,7 @@ function PickRoomRow($rows,[bool]$selfOnly){
 function RunRequest($request) {
  $script:dispatched=$false
  $script:failure=$null
+ $script:mainMissing=$false
  $script:roomHwnd=$null
  $script:targetHwnd=$null
  # The window the user is in now: KakaoTalk windows that jump in front during the request are
@@ -2968,6 +3118,9 @@ function RunRequest($request) {
   }
   'file' {SendFile}
   'health' { $w=Main; @{running=$true;hwnd=$w.Current.NativeWindowHandle;pid=$request.process_id;locked=[bool](LockScreen $w)} }
+  'unlock' { Unlock (Main) ([string]$request.code) }
+  'drafts' { Drafts }
+  'unread' { Unread ([bool]$request.select) }
   'room_check' {
    # Which parts of an open room can be found. Nothing is pressed or typed.
    $w=ReadyRoom $request.room
@@ -3397,11 +3550,7 @@ function RunRequest($request) {
  if($locked){$message=$locked.error}
  $code=if($script:dispatched){'send_unconfirmed'}
        elseif($locked){$locked.code}
-       elseif($message -match 'multiple|ambiguous|found (?:[2-9]|[1-9][0-9]+)\b'){ 'room_ambiguous' }
-       elseif($message -match 'existing draft'){ 'draft_exists' }
-       elseif($message -match 'window changed|room changed'){ 'room_changed' }
-       elseif($message -match 'found 0|room not found'){ 'room_not_found' }
-       else{'target_not_verified'}
+       else{CodeOf $message}
  $failure=@{success=$false;error=$message;before_send=(-not $script:dispatched);code=$code}
  # An action that knows more than its message says (the exact code, the similar room names) adds it here.
  if($script:failure -and -not $script:dispatched){foreach($key in $script:failure.Keys){$failure[$key]=$script:failure[$key]}}

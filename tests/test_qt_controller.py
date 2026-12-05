@@ -183,3 +183,77 @@ def test_ps1_files_have_utf8_bom():
     root = Path(__file__).resolve().parents[1]
     for rel in ('src/kakao_mcp/qt_uia.ps1', 'tests/test_qt_ui.ps1'):
         assert (root / rel).read_bytes().startswith(b'\xef\xbb\xbf'), f'Missing UTF-8 BOM: {rel}'
+
+
+class Screen:
+    """One KakaoTalk (pid 7) whose main window (100) is shown or not; what was started and asked is kept."""
+
+    def __init__(self, monkeypatch, shown, windows=((7, 100, '카카오톡'), (7, 101, '')), age=3600):
+        from kakao_mcp import desktops
+        self.shown, self.started, self.asked, self.clock = list(shown), [], [], 0.0
+        monkeypatch.setattr(qt, '_age', lambda pid: age, raising=False)
+        monkeypatch.setattr(qt, '_qt_windows', lambda: list(windows))
+        monkeypatch.setattr(qt.win32gui, 'IsWindowVisible', self.visible)
+        monkeypatch.setattr(desktops, 'image_path', lambda pid: 'C:/k/KakaoTalk.exe')
+        monkeypatch.setattr(desktops, 'here', lambda: 'SomeDesktop', raising=False)
+        monkeypatch.setattr(desktops, 'start', self.start)
+        monkeypatch.setattr(qt.time, 'sleep', self.sleep)
+        monkeypatch.setattr(qt.time, 'monotonic', lambda: self.clock)
+        monkeypatch.setattr(qt.bridge, 'request', lambda payload, timeout: self.asked.append(payload['action']) or {'chats': []})
+
+    def visible(self, hwnd):
+        if hwnd != 100:
+            return False
+        return self.shown.pop(0) if len(self.shown) > 1 else self.shown[0]
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    def start(self, command, **options):
+        self.started.append((list(command), options.get('desktop'), options.get('leave_job'), options.get('environment')))
+        self.shown = [True]
+        return type('Started', (), {'close': lambda self: None})()
+
+
+def test_a_main_window_that_was_closed_is_opened_again(monkeypatch):
+    # KakaoTalk whose main window is closed goes on running next to the clock, and every tool answered
+    # "KakaoTalk main window not found" (an AI tool then ended KakaoTalk by force). Starting KakaoTalk's
+    # program once more makes the running one show its window, as the user's double click on its icon does.
+    screen = Screen(monkeypatch, [False])
+    assert qt.call('chats') == {'chats': []}
+    assert screen.started == [(['C:/k/KakaoTalk.exe'], 'SomeDesktop', True, 'user')]      # on the desktop it runs on
+    assert screen.asked == ['chats']
+    qt.call('chats')
+    assert len(screen.started) == 1             # the window is there: nothing is started
+
+
+def test_kakaotalk_that_is_starting_is_given_a_moment(monkeypatch):
+    # While KakaoTalk starts, its window is not shown for a moment. That is not a closed window.
+    screen = Screen(monkeypatch, [False, False, False, True])
+    assert qt.call('chats') == {'chats': []}
+    assert screen.started == [] and 0 < screen.clock < 2.5
+
+
+def test_kakaotalk_that_started_just_now_gets_longer(monkeypatch):
+    # A start takes longer on a slow PC (and after a move there is the login in between). Starting KakaoTalk
+    # a second time in the middle of its start helps nothing.
+    screen = Screen(monkeypatch, [False] * 40 + [True], age=5)         # its window comes after four seconds
+    assert qt.call('chats') == {'chats': []}
+    assert screen.started == [] and 3 < screen.clock < 6
+    unknown = Screen(monkeypatch, [False] * 40 + [True], age=None)     # Windows does not say when it started
+    qt.call('chats')
+    assert len(unknown.started) == 1
+
+
+def test_a_window_that_does_not_come_back_leaves_the_answer_to_the_worker(monkeypatch):
+    from kakao_mcp import desktops
+    screen = Screen(monkeypatch, [False])
+    monkeypatch.setattr(desktops, 'start', lambda command, **options: screen.started.append(list(command)) or type('Started', (), {'close': lambda self: None})())
+    assert qt.call('chats') == {'chats': []}    # (the worker says what KakaoTalk shows instead)
+    assert len(screen.started) == 1 and screen.clock < 20
+
+
+def test_kakaotalk_without_a_window_of_that_title_is_left_to_the_worker(monkeypatch):
+    screen = Screen(monkeypatch, [False], windows=((7, 101, '어느 방'),))
+    assert qt.call('rooms') == {'chats': []}
+    assert screen.started == [] and screen.clock == 0

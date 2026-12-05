@@ -798,6 +798,8 @@ def _show(title: str, text: str) -> None:
     """Show text in a plain message box. Opening a .txt file instead depends on the PC's program for .txt
     files, and where Windows cannot start that program nothing appears (or setup reports error 1753)."""
     import ctypes
+    from . import dialogs
+    dialogs.crisp()         # sharp text on a scaled screen
     ctypes.windll.user32.MessageBoxW(None, text, f'KakaoTalkUI MCP - {title}', 0x40 | 0x10000)  # information, in front
 
 

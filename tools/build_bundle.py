@@ -63,8 +63,15 @@ def main():
     package = out / 'app' / 'kakao_mcp'
     package.mkdir(parents=True)
     for source in sorted((ROOT / 'src/kakao_mcp').iterdir()):
-        if source.suffix in {'.py', '.ps1'}:
+        if source.suffix in {'.py', '.ps1', '.ico', '.png'}:
             shutil.copy2(source, package / source.name)
+    # The program's windows run in a copy of pythonw.exe that Windows shows under this program's name and mark
+    # (tools/brand_exe.py says why and what is changed).
+    sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tools')]
+    import brand_exe
+    from kakao_mcp import dialogs, looks
+    brand_exe.brand(python / 'pythonw.exe', python / dialogs.PROGRAM, looks.ico(), description=dialogs.name(True),
+                    english=dialogs.name(False), product='KakaoTalkUI MCP', version=version())
     shutil.copy2(ROOT / 'README.md', out / 'README.md')
     # The same guide under a name that opens in Notepad from the Start menu.
     (out / '사용안내.txt').write_bytes(b'\xef\xbb\xbf' + (ROOT / 'README.md').read_bytes().removeprefix(b'\xef\xbb\xbf'))
@@ -73,10 +80,11 @@ def main():
 
     # The bundle must start on its own: no PATH, no PYTHONPATH from this PC.
     # -B: leave no compiled files behind, they would carry this PC's folder names into the zip.
-    check = subprocess.run([str(python / 'python.exe'), '-B', '-m', 'kakao_mcp', '--version'],
-                           capture_output=True, text=True, env={'SystemRoot': 'C:\\Windows'}, cwd=str(out))
-    if check.returncode or check.stdout.strip() != version():
-        raise SystemExit(f'bundle self-check failed: {check.stdout!r} {check.stderr[-800:]!r}')
+    for program in ('python.exe', dialogs.PROGRAM):
+        check = subprocess.run([str(python / program), '-B', '-m', 'kakao_mcp', '--version'],
+                               capture_output=True, text=True, env={'SystemRoot': 'C:\\Windows'}, cwd=str(out))
+        if check.returncode or check.stdout.strip() != version():
+            raise SystemExit(f'bundle self-check failed ({program}): {check.stdout!r} {check.stderr[-800:]!r}')
 
     files = sorted(path for path in out.rglob('*') if path.is_file())
     size = sum(path.stat().st_size for path in files)

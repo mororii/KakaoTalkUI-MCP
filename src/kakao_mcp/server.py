@@ -16,21 +16,30 @@ from typing import Dict, Literal, Optional
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from . import __version__, backend as controller, config, delivery, parser, saving
+from . import __version__, backend as controller, config, delivery, parser, saving, workspace
 from .ui_lock import operation
 
 ReadMode = Literal["background", "complete"]
 Layout = Literal["flat", "folders"]
+Screen = Literal["status", "view", "hide", "show"]
 
 app = FastMCP(
     "kakaotalkui",
     instructions=(
         "Tools act on the KakaoTalk PC app that is running and logged in on this computer. "
-        "Use the exact room title (kakao_search finds it). Send and read tools open the room by themselves, "
+        "Use the exact room title (kakao_search finds it); for the chat with yourself pass \"나와의 채팅\". "
+        "Send and read tools open the room by themselves, "
         "so there is no need to call kakao_open_room first. Each send call sends once and is never retried: "
         "status 'sent' is done, 'not_sent' means nothing was sent and it is safe to call again, "
         "'unconfirmed' means read the room before sending again. "
-        "Use kakao_send_image for photos and kakao_send_file for any other file, with absolute paths."
+        "Use kakao_send_image for photos and kakao_send_file for any other file, with absolute paths. "
+        "As installed, KakaoTalk is kept on the Workspace (a second desktop) so that its windows never come in "
+        "front of the user's work: the first tool call that works on KakaoTalk moves it there, which restarts "
+        "KakaoTalk once (about 15 seconds), and the user watches it in the \"카카오톡 Workspace\" window. "
+        "kakao_workspace tells where KakaoTalk is, shows that window (\"view\"), takes KakaoTalk out to the "
+        "user's screen (\"show\") or puts it back (\"hide\"). "
+        "Never end KakaoTalk's or this server's processes yourself: to restart KakaoTalk, move it with "
+        "kakao_workspace."
     ),
 )
 
@@ -41,19 +50,112 @@ READ_ONLY = {
 
 
 _ui_queue = asyncio.Lock()
+TOOLS = {}                              # name -> the plain function (what the helper on the workspace runs)
+HERE = {'kakao_workspace'}              # tools that run in this process wherever KakaoTalk is
+# Tools that only look: KakaoTalk the user took out is not closed and started on the workspace for them.
+LOOKS = {'kakao_health_check', 'kakao_list_open_rooms', 'kakao_get_monitor_events', 'kakao_stop_monitor'}
+READS = {'kakao_read_messages', 'kakao_save_messages', 'kakao_extract_links'}
+
+
+def moves(name, arguments):
+    """True when this call may take KakaoTalk to the workspace first (the setting asks for it). Not a call that
+    only looks, and not a read with the real keyboard and clipboard, which works on the user's screen only."""
+    if name in LOOKS:
+        return False
+    return not (name in READS and (arguments.get('read_mode') or os.environ.get('KAKAO_QT_READ_MODE')) == 'complete')
+
+
+def run_tool(function, args, kwargs):
+    """Run the tool where KakaoTalk is: here, or through the helper on the workspace desktop."""
+    name = function.__name__
+    arguments = inspect.signature(function).bind(*args, **kwargs).arguments
+    there = name not in HERE and workspace.route(move=moves(name, arguments))
+    if there:
+        result = workspace.forward(name, arguments)
+    else:
+        result = workspace.through_lock(name, lambda: function(*args, **kwargs))
+    if name == 'kakao_health_check' and isinstance(result, dict):
+        result['screen'] = 'workspace' if there else 'normal'
+        result['workspace'] = workspace.status()['message']     # what the next tool call does about it
+    return result
+
+
+# The chat with yourself has the user's own name for its title, and KakaoTalk's search finds nothing for
+# the words people say for it. Those words are taken as its name (spaces and case aside).
+_SELF_CHAT = {'나와의채팅', '나와의대화', '나와의채팅방', '나와의대화방', 'mychatroom', 'chatwithmyself'}
+_ME: dict = {}
+
+
+def is_self_chat(name):
+    return ''.join(str(name).split()).casefold() in _SELF_CHAT
+
+
+def my_chat():
+    """The title of the chat with yourself: the user's own name, which KakaoTalk shows at the top of the friend
+    list. Looked up once in ten minutes (it takes a second or two)."""
+    kept = _ME.get('name')
+    if kept and time.time() - kept[0] < 600:
+        return kept[1]
+    qt = _qt()
+    if not qt:
+        raise delivery.DeliveryError('unsupported_client', 'The chat with yourself is found by these words only with '
+                                     "the new (Qt) KakaoTalk for PC. Pass its exact title: the user's own name.")
+    rows = qt.list_friends(limit=1).get('friends') or []
+    mine = next((str(row.get('name') or '') for row in rows if str(row.get('kind') or '').startswith('ContactMe')), '')
+    name = mine.split(', ')[0]
+    if not name:
+        raise delivery.DeliveryError('room_not_found', "Could not read the user's own profile at the top of the friend "
+                                     'list, so the chat with yourself was not found. Pass its exact title: the '
+                                     "user's own name as KakaoTalk shows it.")
+    _ME['name'] = (time.time(), name)
+    return name
+
+
+def _titled(function):
+    """The tool, taking the words for the chat with yourself as room_name (or among room_names)."""
+    parameters = inspect.signature(function).parameters
+    if 'room_name' not in parameters and 'room_names' not in parameters:
+        return function
+
+    def real(args, kwargs):
+        bound = inspect.signature(function).bind(*args, **kwargs)
+        name, names = bound.arguments.get('room_name'), bound.arguments.get('room_names')
+        if isinstance(name, str) and is_self_chat(name):
+            bound.arguments['room_name'] = my_chat()
+        if isinstance(names, list) and any(isinstance(one, str) and is_self_chat(one) for one in names):
+            bound.arguments['room_names'] = [my_chat() if isinstance(one, str) and is_self_chat(one) else one for one in names]
+        return bound.args, bound.kwargs
+
+    if inspect.iscoroutinefunction(function):
+        @wraps(function)
+        async def named(*args, **kwargs):
+            args, kwargs = await asyncio.to_thread(real, args, kwargs)
+            return await function(*args, **kwargs)
+    else:
+        @wraps(function)
+        def named(*args, **kwargs):
+            args, kwargs = real(args, kwargs)
+            return function(*args, **kwargs)
+    return named
 
 
 def tool(function):
+    runs = _titled(function)        # (what the helper on the workspace runs too)
+
     @wraps(function)
     async def invoke(*args, **kwargs):
         try:
             if inspect.iscoroutinefunction(function):
-                result = await function(*args, **kwargs)
+                name = function.__name__
+                if name not in HERE and await asyncio.to_thread(workspace.route, moves(name, kwargs)):
+                    result = await asyncio.to_thread(workspace.forward, name, kwargs)
+                else:
+                    result = await runs(*args, **kwargs)
             else:
                 # UI work runs off the server loop, one call at a time in arrival order,
                 # so parallel tool calls wait their turn instead of failing as "busy".
                 async with _ui_queue:
-                    result = await asyncio.to_thread(function, *args, **kwargs)
+                    result = await asyncio.to_thread(run_tool, runs, args, kwargs)
         except Exception as error:
             result = {"error": str(error), "code": delivery.error_code(error)}
             if getattr(error, "candidates", None):
@@ -65,6 +167,7 @@ def tool(function):
                               content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False))])
     annotations = ToolAnnotations(readOnlyHint=True, openWorldHint=False) if function.__name__ in READ_ONLY else None
     app.tool(structured_output=False, annotations=annotations)(invoke)
+    TOOLS[function.__name__] = runs
     return function
 
 
@@ -78,7 +181,9 @@ def _qt():
 @tool
 def kakao_health_check() -> Dict:
     """Check that KakaoTalk is running on this PC and report its version, whether it is in lock mode
-    ("locked") and the open chat rooms count."""
+    ("locked"), the open chat rooms count, and where it is ("screen", with "workspace" saying what the next
+    tool call does about it). A lock screen is opened with the lock code kept in the settings ("unlocked").
+    This check never moves KakaoTalk."""
     from . import qt_controller, controller as legacy
     report = {"mcp_version": __version__}
     impl = qt_controller if qt_controller.available() else legacy
@@ -104,13 +209,65 @@ def kakao_health_check() -> Dict:
     if impl is qt_controller:
         try:
             report["locked"] = bool(qt_controller.call("health").get("locked"))
-            if report["locked"]:
-                report["message"] = ("KakaoTalk is in lock mode. Enter the lock code in the KakaoTalk window; "
-                                     "the other tools do not work until then.")
         except Exception as error:  # the lock state is only extra information
             report["lock_check_error"] = str(error)
+        if report.get("locked") and workspace.lock_code():
+            try:
+                opened = workspace.unlock()
+                if opened.get("error"):
+                    report["unlock_error"] = opened["error"]
+                else:
+                    report.update(locked=bool(opened.get("locked")), unlocked=True)
+            except Exception as error:  # a code KakaoTalk refused: typed once, said here, not typed again
+                report["unlock_error"] = str(error)
+        if report.get("locked"):
+            report["message"] = ("KakaoTalk is in lock mode; the other tools do not work until it is opened. "
+                                 "The user types the lock code in the KakaoTalk window, or keeps it in "
+                                 '"카카오톡 Workspace 설정" so that it is opened for them.')
     report["open_room_count"] = len(impl.list_chat_windows())
     return report
+
+
+@tool
+def kakao_workspace(action: Screen = "status", discard_drafts: bool = False) -> Dict:
+    """Where KakaoTalk runs, and the way to move or restart it.
+
+    As installed (setting "hidden") the tools work on the Workspace: a second Windows desktop, where
+    KakaoTalk's windows cannot come in front of what the user is doing. KakaoTalk's own windows are not on the
+    user's screen then; the user watches and uses it in the "카카오톡 Workspace" window, a live picture of it
+    that opens by itself while a tool works. With the setting "normal" (the user turned the Workspace off in
+    "카카오톡 Workspace 설정") the tools work on the user's screen and nothing is moved unless it is asked for.
+
+    action "status": where KakaoTalk is and what the next tool call will do about it.
+    "view": open the 카카오톡 Workspace window, or bring it up. Use it when the user wants to see or watch
+    KakaoTalk while it is hidden ("보여줘"): nothing is restarted and the tools go on working on the Workspace.
+    "show": take KakaoTalk out to the user's own screen ("카카오톡 꺼내줘").
+    "hide": put it on the Workspace ("숨겨줘").
+
+    A move closes KakaoTalk and starts it again: about 15 seconds, and open chat rooms close. That goes for
+    "show", for "hide", and for the first tool call that works on KakaoTalk while it is on the user's screen
+    with the setting "hidden": KakaoTalk that was taken out goes back at that call, unless the user is in it
+    then (its window in front, or text typed and not sent). kakao_health_check and this tool never move it.
+    Text typed in a room and not sent would be lost by a move, so "show" and "hide" stop with code
+    "draft_exists" and the room names; ask the user, then call again with discard_drafts=true.
+
+    To restart KakaoTalk, move it ("hide", or "show" and then "hide"). Never end KakaoTalk or
+    KakaoTalkWorkspace.exe yourself (Stop-Process, taskkill, the task manager).
+    Lock mode is opened with the lock code the user keeps in "카카오톡 Workspace 설정", on either screen.
+    On the Workspace every tool works but one: reading with read_mode 'complete' needs the real keyboard,
+    so it answers "needs_users_screen" there; "show" first when the user wants that (that read does not
+    move KakaoTalk back)."""
+    if action == "status":
+        return workspace.status()
+    if action == "view":
+        return workspace.look()
+    if action == "hide":
+        answer = workspace.hide(discard_drafts=discard_drafts)
+        workspace._show_view()      # the user sees where KakaoTalk went, now and not at the next tool call
+        return answer
+    if action == "show":
+        return workspace.show(discard_drafts=discard_drafts)
+    return {"error": 'action must be "status", "view", "hide" or "show"', "code": "invalid_argument"}
 
 
 @tool
@@ -231,12 +388,16 @@ def kakao_list_friends(max_friends: Optional[int] = None, refresh: bool = False)
 @tool
 def kakao_search(query: str) -> Dict:
     """Find friends and chat rooms by name with KakaoTalk's own search box (about a second).
-    type is 'chat' or 'friend'; a chat's title is the exact name to pass to the other tools."""
+    type is 'chat' or 'friend'; a chat's title is the exact name to pass to the other tools.
+    The chat with yourself needs no search: pass "나와의 채팅" as room_name to any tool (its title is the
+    user's own name, which a search for "나와의 채팅" looks up too)."""
     if not query.strip():
         return {"error": "query cannot be empty", "code": "invalid_argument"}
     qt = _qt()
     if not qt:
         return {"error": "Search needs the new (Qt) KakaoTalk for PC", "code": "unsupported_client"}
+    if is_self_chat(query):
+        query = my_chat()       # KakaoTalk's search finds nothing for the words themselves
     results = []
     for entry in qt.search(query).get("results", []):
         label, kind = entry.get("name") or "", entry.get("kind") or ""
@@ -419,7 +580,19 @@ def kakao_list_participants(room_name: str) -> Dict:
 
 # ---------------------------------------------------------------- reading
 
+NEEDS_SCREEN = (
+    "read_mode 'complete' copies the conversation with the real keyboard and clipboard, and those do not reach "
+    "KakaoTalk while it is on the workspace. Nothing was read. Read again without read_mode (the default reads in "
+    "the background; max_messages or date reads further back). If the user wants the complete copy: tell them "
+    "KakaoTalk will close and start again, call kakao_workspace with action \"show\" to bring it to their screen, "
+    "then read with read_mode 'complete'."
+)
+
+
 def _read(room_name, read_mode, max_messages, since=None):
+    if os.environ.get(workspace.BACKEND) and (read_mode or os.environ.get('KAKAO_QT_READ_MODE')) == 'complete':
+        # This process is the helper on the workspace. Said before the room is opened: nothing is tried there.
+        raise delivery.DeliveryError("needs_users_screen", NEEDS_SCREEN)
     if since and not _qt():
         raise delivery.DeliveryError("unsupported_client", "Reading by date needs the new (Qt) KakaoTalk for PC")
     with operation():
@@ -465,7 +638,9 @@ def kakao_read_messages(room_name: str, max_messages: Optional[int] = None, send
     the first date line reached: pass date to get one day's messages exactly.
     read_mode 'background' (default) does not use the keyboard or clipboard. 'complete' copies the whole
     loaded conversation through the clipboard: one fast step for long histories, but the room comes to
-    the front for a moment.
+    the front for a moment. 'complete' cannot be done while KakaoTalk is on the workspace (code
+    "needs_users_screen"): read in the background there, or bring KakaoTalk to the user's screen first
+    with kakao_workspace "show".
 
     Args:
         room_name: Exact chat room title.
@@ -842,6 +1017,32 @@ async def kakao_get_monitor_events(wait_sec: float = 0, room_name: Optional[str]
     return {"monitoring": running, "event_count": len(events), "events": events, "status": status}
 
 
+def workspace_command(words):
+    """python -m kakao_mcp --workspace <verb>: what the shortcuts, the installer and the uninstaller run.
+    toggle | hide | show | status   move KakaoTalk, the way the button does (asks before typed text is lost)
+    settings                        the settings window
+    use hidden | use normal         the setting, without a window (the installer)
+    resume                          the button again, when KakaoTalk is hidden (the installer, after an update)
+    leave                           KakaoTalk back to the screen and the button closed (the uninstaller)"""
+    verb = (words[:1] or ["status"])[0]
+    if verb == "settings":
+        from . import tray
+        return 0 if tray.settings_window() else 1
+    if verb == "resume":
+        if workspace.place() == "workspace":
+            workspace._show_button()
+        return 0
+    if verb == "use":
+        if words[1:] not in (["hidden"], ["normal"]):
+            return 2
+        workspace.save_settings(screen=words[1])
+        return 0
+    report = workspace.leave() if verb == "leave" else workspace.button(verb)
+    if sys.stdout is not None:
+        print(json.dumps(report, ensure_ascii=True))
+    return 1 if "error" in report else 0
+
+
 def main():
     if sys.stderr is None:
         # Started without a console and without an error pipe: give the logging somewhere to go.
@@ -856,6 +1057,17 @@ def main():
         report = kakao_health_check()
         print(json.dumps(report, indent=2, ensure_ascii=True))
         raise SystemExit(0 if report.get("running") else 1)
+    if sys.argv[1:] == ["--tray"]:
+        # The button next to the clock: where KakaoTalk is, hide and take out, settings, notices.
+        from . import tray
+        tray.main()
+        return
+    if sys.argv[1:2] == ["--view"]:
+        from . import view
+        view.main(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ["--workspace"]:
+        raise SystemExit(workspace_command(sys.argv[2:]))
     app.run(transport="stdio")
 
 

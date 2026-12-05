@@ -103,6 +103,7 @@ def compare_payload(app):
 async def stdio(server):
     keep = ('PATH', 'SYSTEMROOT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'COMSPEC')
     env = {key: os.environ[key] for key in keep if key in os.environ}
+    env['KAKAOTALKUI_SCREEN'] = 'normal'       # this check never moves KakaoTalk, whatever this PC's settings say
     started = time.perf_counter()
     async with stdio_client(StdioServerParameters(command=str(server), args=['-m', 'kakao_mcp'], env=env)) as (reader, writer):
         async with ClientSession(reader, writer) as session:
@@ -182,12 +183,12 @@ def main():
     group = next((folder for folder in groups if folder.is_dir()), None)
     links = shortcuts(group) if group else {}
     good_links = all(row is None or (Path(row['target']).resolve().is_relative_to(app)) for row in links.values())
-    check(len(links) == 4 and good_links, 'install: four Start menu entries that start this install',
+    check(len(links) == 7 and good_links, 'install: seven Start menu entries that start this install',
           names=sorted(links), in_real_start_menu=group == groups[0],
           arguments=[row['arguments'][:60] for row in links.values() if row and row['arguments']])
     check(len(uninstall_entries(display)) == 1, 'install: listed once under Windows installed apps')
     health = asyncio.run(stdio(app / 'python' / 'pythonw.exe'))
-    check(health['tools'] == 22 and health['running'] is True, 'installed server: connects without a console, lists 22 tools, health check runs', **health)
+    check(health['tools'] == 23 and health['running'] is True, 'installed server: connects without a console, lists 23 tools, health check runs', **health)
 
     # 2. the same installer again while an AI tool has the server running
     server = subprocess.Popen([str(app / 'python' / 'pythonw.exe'), '-m', 'kakao_mcp'], stdin=subprocess.PIPE,

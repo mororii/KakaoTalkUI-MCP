@@ -9,9 +9,11 @@ import win32api
 import win32gui
 import win32process
 
-from . import controller as legacy
+from . import controller as legacy, desktops
 from .ui_lock import operation
 from .qt_bridge import bridge
+
+MAIN_TITLES = {'카카오톡', 'KakaoTalk'}
 
 
 def _qt_windows():
@@ -41,11 +43,60 @@ def _qt_windows():
     return windows
 
 
+def _age(pid):
+    """Seconds since that program was started (None where Windows does not say)."""
+    try:
+        handle = win32api.OpenProcess(0x1000, False, pid)
+        try:
+            started = win32process.GetProcessTimes(handle)['CreationTime']
+        finally:
+            handle.Close()
+        return time.time() - started.timestamp()
+    except Exception:
+        return None
+
+
+def reopen_main(windows, wait=10.0):
+    """KakaoTalk whose main window was closed goes on running next to the clock, with nothing a tool can work
+    on. Starting KakaoTalk's program once more makes the running one show its window, as a double click on its
+    icon does; that is done here, on the desktop this KakaoTalk is on. True when the program was started.
+
+    A window that is not shown for a moment is KakaoTalk starting: it gets that moment first, and longer when
+    KakaoTalk was started less than half a minute ago (a second start in the middle of the first helps nothing).
+    What does not come back is left to the worker, which says what KakaoTalk shows instead."""
+    mains = [(pid, hwnd) for pid, hwnd, title in windows if title in MAIN_TITLES]
+
+    def shown():
+        return any(win32gui.IsWindowVisible(hwnd) for _, hwnd in mains)
+
+    def comes(seconds, step):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            time.sleep(step)
+            if shown():
+                return True
+        return False
+
+    if not mains or shown():
+        return False
+    age = _age(mains[0][0])
+    if comes(12.0 if age is not None and age < 30 else 2.0, 0.1):
+        return False
+    exe = desktops.image_path(mains[0][0])
+    if not exe:
+        return False
+    desktops.start([exe], desktop=desktops.here(), environment='user', folder=str(Path(exe).parent), leave_job=True).close()
+    comes(wait, 0.2)
+    return True
+
+
 def call(action, **arguments):
     with operation():
-        pids = {pid for pid, _, _ in _qt_windows()}
+        windows = _qt_windows()
+        pids = {pid for pid, _, _ in windows}
         if len(pids) != 1:
             raise RuntimeError(f'Expected one accessible Qt KakaoTalk process on this desktop, found {len(pids)}')
+        reopen_main(windows)
         if action == 'download':
             # The worker stops starting new rows after its budget; one large photo bundle or file
             # already being saved may still take a few minutes.
@@ -73,7 +124,7 @@ def available():
 
 def is_kakaotalk_running():
     windows = _qt_windows()
-    main = [(pid, hwnd) for pid, hwnd, title in windows if title in {'카카오톡', 'KakaoTalk'}]
+    main = [(pid, hwnd) for pid, hwnd, title in windows if title in MAIN_TITLES]
     if len(main) == 1 and len({pid for pid, _, _ in windows}) == 1:
         pid, hwnd = main[0]
         return {'running': True, 'pid': pid, 'hwnd': hwnd}
